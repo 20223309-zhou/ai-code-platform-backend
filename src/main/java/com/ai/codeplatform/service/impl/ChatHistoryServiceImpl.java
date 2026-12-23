@@ -2,13 +2,20 @@ package com.ai.codeplatform.service.impl;
 
 import cn.hutool.core.collection.CollUtil;
 import cn.hutool.core.util.StrUtil;
+import cn.hutool.json.JSONArray;
+import cn.hutool.json.JSONObject;
+import cn.hutool.json.JSONUtil;
 import com.ai.codeplatform.constant.UserConstant;
 import com.ai.codeplatform.exception.BusinessException;
 import com.ai.codeplatform.exception.ErrorCode;
 import com.ai.codeplatform.model.dto.chathistory.ChatHistoryQueryRequest;
 import com.ai.codeplatform.model.entity.App;
+import com.ai.codeplatform.model.entity.AppAttachment;
 import com.ai.codeplatform.model.entity.User;
 import com.ai.codeplatform.model.enums.ChatHistoryMessageTypeEnum;
+import com.ai.codeplatform.model.vo.AttachmentVO;
+import com.ai.codeplatform.model.vo.ChatHistoryVO;
+import com.ai.codeplatform.service.AppAttachmentService;
 import com.ai.codeplatform.service.AppService;
 import com.mybatisflex.core.paginate.Page;
 import com.mybatisflex.core.query.QueryWrapper;
@@ -25,6 +32,7 @@ import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -38,6 +46,9 @@ public class ChatHistoryServiceImpl extends ServiceImpl<ChatHistoryMapper, ChatH
     @Resource
     @Lazy
     private AppService appService;
+
+    @Resource
+    private AppAttachmentService appAttachmentService;
 
     /**
      * 添加对话消息
@@ -171,6 +182,118 @@ public class ChatHistoryServiceImpl extends ServiceImpl<ChatHistoryMapper, ChatH
         QueryWrapper queryWrapper = this.getQueryWrapper(queryRequest);
         // 查询数据
         return this.page(Page.of(1, pageSize), queryWrapper);
+    }
+
+    /**
+     * 分页查询某个应用的对话历史（游标查询），返回脱离附件全文的 VO。
+     * 复用 {@link #listAppChatHistoryByPage} 的查询 + 鉴权，再把实体转 VO。
+     */
+    @Override
+    public Page<ChatHistoryVO> listAppChatHistoryVOByPage(Long appId, int pageSize,
+                                                          LocalDateTime lastCreateTime,
+                                                          User loginUser) {
+        Page<ChatHistory> entityPage = this.listAppChatHistoryByPage(appId, pageSize, lastCreateTime, loginUser);
+        Page<ChatHistoryVO> voPage = new Page<>();
+        voPage.setPageNumber(entityPage.getPageNumber());
+        voPage.setPageSize(entityPage.getPageSize());
+        voPage.setTotalPage(entityPage.getTotalPage());
+        voPage.setTotalRow(entityPage.getTotalRow());
+        voPage.setRecords(this.toVOList(entityPage.getRecords()));
+        return voPage;
+    }
+
+    /**
+     * 对话历史实体 → 对前端友好的 VO。
+     * 关键点：user 消息的 {@code message} 是 JSON 数组（用户原话 + 附件内容），
+     * 这里把附件正文剥掉，只留用户原话；附件元数据从 app_attachment 表按 chatHistoryId 取。
+     * 若某条 user 消息解析不出文本附件（如历史数据格式异常），退回展示原 message 文本。
+     */
+    @Override
+    public List<ChatHistoryVO> toVOList(List<ChatHistory> histories) {
+        if (CollUtil.isEmpty(histories)) {
+            return List.of();
+        }
+        List<ChatHistoryVO> voList = new ArrayList<>(histories.size());
+        for (ChatHistory history : histories) {
+            ChatHistoryVO vo = new ChatHistoryVO();
+            vo.setId(history.getId());
+            vo.setAppId(history.getAppId());
+            vo.setUserId(history.getUserId());
+            vo.setMessageType(history.getMessageType());
+            vo.setCreateTime(history.getCreateTime());
+            vo.setUpdateTime(history.getUpdateTime());
+
+            if (ChatHistoryMessageTypeEnum.USER.getValue().equals(history.getMessageType())) {
+                // 解析 JSON 数组：附件正文留在库里，这里只取用户原话；
+                // 同时把附件记录映射成 AttachmentVO（content 置 null，不吐全文）
+                String raw = history.getMessage();
+                UserMessageParts parts = parseUserMessageParts(raw);
+                vo.setText(parts.userText);
+                List<AppAttachment> attachments = appAttachmentService.listByChatHistoryId(history.getId());
+                List<AttachmentVO> attachmentVOs = new ArrayList<>(attachments.size());
+                for (AppAttachment a : attachments) {
+                    AttachmentVO av = new AttachmentVO();
+                    av.setId(a.getId());
+                    av.setFileName(a.getFileName());
+                    av.setFileType(a.getFileType());
+                    av.setMimeType(a.getMimeType());
+                    av.setFileSize(a.getFileSize());
+                    av.setUrl(a.getUrl());
+                    attachmentVOs.add(av);
+                }
+                vo.setAttachments(attachmentVOs);
+            } else {
+                // AI 回复就是纯文本，原样返回
+                vo.setText(history.getMessage());
+                vo.setAttachments(List.of());
+            }
+            voList.add(vo);
+        }
+        return voList;
+    }
+
+    /**
+     * 从 user 消息的 JSON 数组里拆出「用户原话」。
+     * 格式：{@code [{"type":"text","text":"<用户原话>"}, {"type":"image",...}, {"type":"md","text":...}]}
+     */
+    private UserMessageParts parseUserMessageParts(String raw) {
+        String fallback = raw == null ? "" : raw;
+        if (StrUtil.isBlank(raw) || !JSONUtil.isJsonArray(raw)) {
+            return new UserMessageParts(fallback);
+        }
+        JSONArray array = JSONUtil.parseArray(raw);
+        StringBuilder userText = new StringBuilder();
+        for (int i = 0; i < array.size(); i++) {
+            Object item = array.get(i);
+            if (!(item instanceof JSONObject obj)) {
+                continue;
+            }
+            // 第一条 type=text 且无附加标识的内容视为用户原话；
+            // 后续所有条目（text 附件 / image）都视为附件，不拼入原话
+            String type = obj.getStr("type");
+            if ("text".equals(type) && userText.length() == 0) {
+                String t = obj.getStr("text");
+                if (StrUtil.isNotBlank(t)) {
+                    userText.append(t);
+                }
+            }
+        }
+        // 极端情况：没有任何 text 条目时退回原文
+        if (userText.length() == 0) {
+            return new UserMessageParts(fallback);
+        }
+        return new UserMessageParts(userText.toString());
+    }
+
+    /**
+     * 用户消息拆解结果（用户原话）。
+     */
+    private static final class UserMessageParts {
+        final String userText;
+
+        UserMessageParts(String userText) {
+            this.userText = userText;
+        }
     }
 
     /**

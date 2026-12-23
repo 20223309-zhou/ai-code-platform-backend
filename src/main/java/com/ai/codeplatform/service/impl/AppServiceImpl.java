@@ -22,6 +22,8 @@ import com.ai.codeplatform.manager.CosManager;
 import com.ai.codeplatform.mapper.UserMapper;
 import com.ai.codeplatform.model.dto.app.AppAddRequest;
 import com.ai.codeplatform.model.dto.app.AppQueryRequest;
+import com.ai.codeplatform.model.entity.AppAttachment;
+import com.ai.codeplatform.model.entity.ChatHistory;
 import com.ai.codeplatform.model.entity.ChatHistoryOriginal;
 import com.ai.codeplatform.model.entity.User;
 import com.ai.codeplatform.model.enums.ChatHistoryMessageTypeEnum;
@@ -50,6 +52,11 @@ import reactor.core.publisher.Flux;
 import java.io.File;
 import java.io.IOException;
 import java.io.Serializable;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.Charset;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.util.*;
@@ -105,6 +112,9 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
 
     @Resource
     private ChatHistoryOriginalService chatHistoryOriginalService;
+
+    @Resource
+    private AppAttachmentService appAttachmentService;
 
     @Resource
     private QdrantDocumentLoader qdrantDocumentLoader;
@@ -317,32 +327,27 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
             throw new BusinessException(ErrorCode.SYSTEM_ERROR, "不支持的代码生成类型");
         }
         // 5.校验用户提示词的合法性（考虑上传的文件）
-        AiCodeGenTypeRoutingService routingService = aiCodeGenTypeRoutingServiceFactory.createAiCodeGenTypeRoutingService();
-        String intentMessage = message;
         if (files != null && files.length > 0) {
             boolean hasImage = false, hasText = false;
             for (MultipartFile f : files) {
-                if (f.getSize() > 1024 * 1024 * 5) {
-                    throw new BusinessException(ErrorCode.OPERATION_ERROR, "文件大小不能超过 5MB");
-                }
                 String ct = f.getContentType();
-                if (ct != null && ct.startsWith("image/")) hasImage = true;
-                else if (isTextFile(f)){
-                    hasText = true;
+                boolean isImage = ct != null && ct.startsWith("image/");
+                // 文本附件会被整段拼进用户提示词（每轮请求都发），5MB 会直接撑爆模型上下文，
+                // 故单独收紧到 1MB；图片走多模态 URL，维持 5MB。
+                long maxSize = isImage ? 5L * 1024 * 1024 : 1024 * 1024;
+                if (f.getSize() > maxSize) {
+                    throw new BusinessException(ErrorCode.OPERATION_ERROR,
+                            isImage ? "图片大小不能超过 5MB" : "文本文件大小不能超过 1MB");
                 }
-                else{
+                if (isImage) {
+                    hasImage = true;
+                } else if (isTextFile(f)) {
+                    hasText = true;
+                } else {
                     throw new BusinessException(ErrorCode.OPERATION_ERROR, "请上传正确的附件！");
                 }
             }
-            if (hasImage && hasText) intentMessage += " (用户上传了参考图片和需求文档)";
-            else if (hasImage) intentMessage += " (用户上传了参考图片)";
-            else if (hasText) intentMessage += " (用户上传了需求文档)";
         }
-//        boolean designRelated = routingService.isDesignRelated(intentMessage);
-//        designRelated = true;
-//        if (!designRelated) {
-//            throw new BusinessException(ErrorCode.OPERATION_ERROR, "请提供具体的网页修改需求或功能描述。");
-//        }
 
         // 6. 构建用户消息内容列表
         List<Content> contents = new ArrayList<>();
@@ -354,10 +359,21 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
         textMap.put("type", "text");
         textMap.put("text", textContent.text());
         serializableContents.add(textMap);
+        // 附件留痕用的待写入记录，等第 10 步拿到用户消息行 id 后再回填关联并落库
+        List<AppAttachment> pendingAttachments = new ArrayList<>();
         if (files != null) {
             for (MultipartFile file : files) {
                 String contentType = file.getContentType();
+                String originalFileName = file.getOriginalFilename();
                 Map<String, Object> contentMap = new HashMap<>();
+                AppAttachment attachment = AppAttachment.builder()
+                        .appId(appId)
+                        .userId(loginUser.getId())
+                        .fileName(originalFileName)
+                        .mimeType(contentType)
+                        .fileSize(file.getSize())
+                        .status("used")
+                        .build();
                 if (contentType != null && contentType.startsWith("image/")) {
                     // 图片 → ImageContent
                     String imageUrl = cosManager.putUserImage(loginUser.getId(), file, "chat_photo/" + loginUser.getId());
@@ -367,27 +383,39 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
                     contentMap.put("type", "image");
                     contentMap.put("mimeType", "image/" + imageSuffix);
                     contentMap.put("url", imageUrl);
+                    contentMap.put("fileName", originalFileName);
+
+                    attachment.setFileType("image");
+                    attachment.setMimeType("image/" + imageSuffix);
+                    attachment.setUrl(imageUrl);
                 } else if (isTextFile(file)) {
                     // 文本文件 → 读取内容 → TextContent
-                    String text = null;
+                    String text;
                     try {
-                        text = new String(file.getBytes(), StandardCharsets.UTF_8);
-                    } catch (Exception e) {
-                        try {
-                            text = new String(file.getBytes(), "GBK");
-                        } catch (IOException ex) {
-                            throw new BusinessException(ErrorCode.SYSTEM_ERROR, "文本文件转换异常");
-                        }
+                        text = decodeText(file.getBytes());
+                    } catch (IOException e) {
+                        throw new BusinessException(ErrorCode.SYSTEM_ERROR, "文本文件读取异常");
                     }
-                    contents.add(new TextContent("=== 上传的文件内容 ===\n" + text));
-                    if(file.getOriginalFilename() != null){
-                        contentMap.put("type", file.getOriginalFilename().toLowerCase().substring(file.getOriginalFilename().lastIndexOf(".")+1));
-                    }else{
-                        contentMap.put("type", "text");
+                    String wrappedText = "=== 上传的文件内容 ===\n" + text;
+                    contents.add(new TextContent(wrappedText));
+                    String fileType;
+                    if (originalFileName != null) {
+                        fileType = originalFileName.toLowerCase().substring(originalFileName.lastIndexOf(".") + 1);
+                    } else {
+                        fileType = "text";
                     }
-                    contentMap.put("text", "=== 上传的文件内容 ===\n" + text);
+                    // 注意：消息 JSON 里<b>不再写附件全文</b>，只留引用（文件名 + 类型）。
+                    // 全文只存在 app_attachment.content —— 否则 chat_history 行会被撑大，
+                    // 且回放时同一份内容会被重复计入 token 预算。回放按 chatHistoryOriginalId
+                    // 从附件表取全文还原（见 ChatHistoryOriginalServiceImpl#deserializeUserMessage）。
+                    contentMap.put("type", fileType);
+                    contentMap.put("fileName", originalFileName);
+
+                    attachment.setFileType(fileType);
+                    attachment.setContent(wrappedText);
                 }
                 serializableContents.add(contentMap);
+                pendingAttachments.add(attachment);
             }
         }
         // 8. 构造多模态 UserMessage
@@ -395,9 +423,17 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
         // 9. 序列化为 JSON 字符串
         String messageStr = JSONUtil.toJsonStr(serializableContents);
 
-        // 10. 通过校验后，添加用户消息到对话历史
-        chatHistoryService.addChatMessage(appId, messageStr, ChatHistoryMessageTypeEnum.USER.getValue(), loginUser.getId());
-        chatHistoryOriginalService.addOriginalChatMessage(appId, messageStr, ChatHistoryMessageTypeEnum.USER.getValue(), loginUser.getId());
+        // 10. 通过校验后，添加用户消息到对话历史。
+        //     这里不走 addChatMessage(...) 的 boolean 封装，而是自建实体 save()，
+        //     以便拿到雪花 id —— 附件要按这个 id 挂到本条提示词上。
+        Long chatHistoryId = saveUserChatHistory(appId, messageStr, loginUser.getId());
+        Long chatHistoryOriginalId = saveUserChatHistoryOriginal(appId, messageStr, loginUser.getId());
+        // 10.1 附件留痕：把附件关联到上面两条用户消息行并落库
+        for (AppAttachment attachment : pendingAttachments) {
+            attachment.setChatHistoryId(chatHistoryId);
+            attachment.setChatHistoryOriginalId(chatHistoryOriginalId);
+        }
+        saveAttachments(appId, pendingAttachments);
         // 11. 注册取消标志
         cancelGenerationManager.register(appId);
         // 12. 调用 AI 生成代码（流式）
@@ -406,6 +442,88 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
         return streamHandlerExecutor
                 .doExecute(codeStream, chatHistoryService, chatHistoryOriginalService, appId, loginUser, codeGenTypeEnum)
                 .doFinally(signalType -> cancelGenerationManager.remove(appId));
+    }
+
+    /**
+     * 保存一条「用户」类型的会话历史（chat_history），并返回雪花 id。
+     * 附件需要按这个 id 挂到本条提示词上，故不能走 {@code addChatMessage(...)} 那类只返回
+     * boolean 的封装：MyBatis-Flex 会在 save() 成功后将生成的雪花 id 回填到实体。
+     *
+     * @return 新建行的 id；保存失败返回 null（附件退化为不关联，不影响生成主流程）
+     */
+    private Long saveUserChatHistory(Long appId, String message, Long userId) {
+        ChatHistory row = ChatHistory.builder()
+                .appId(appId)
+                .userId(userId)
+                .message(message)
+                .messageType(ChatHistoryMessageTypeEnum.USER.getValue())
+                .build();
+        return chatHistoryService.save(row) ? row.getId() : null;
+    }
+
+    /**
+     * 保存一条「用户」类型的原始会话历史（chat_history_original），并返回雪花 id。
+     * 与 {@link #saveUserChatHistory} 是同一句提示词的两份落库：前者给前端展示，
+     * 后者给记忆回放。附件表两个 id 都要记，否则回放端会断链。
+     */
+    private Long saveUserChatHistoryOriginal(Long appId, String message, Long userId) {
+        ChatHistoryOriginal row = ChatHistoryOriginal.builder()
+                .appId(appId)
+                .userId(userId)
+                .message(message)
+                .messageType(ChatHistoryMessageTypeEnum.USER.getValue())
+                .build();
+        return chatHistoryOriginalService.save(row) ? row.getId() : null;
+    }
+
+    /**
+     * 附件留痕落库。失败只记日志，不影响代码生成主流程 —— 附件是一份可追溯记录，
+     * 丢了不该让用户这次生成失败。
+     */
+    private void saveAttachments(Long appId, List<AppAttachment> attachments) {
+        if (CollUtil.isEmpty(attachments)) {
+            return;
+        }
+        try {
+            appAttachmentService.saveBatch(attachments);
+        } catch (Exception e) {
+            log.warn("附件留痕写入失败，不影响本次生成。appId: {}, 数量: {}, 原因: {}",
+                    appId, attachments.size(), e.toString());
+        }
+    }
+
+    /**
+     * 解码文本附件字节内容。
+     * 优先严格按 UTF-8 解码；一旦遇到非法/截断字节（如 GBK 编码的中文 txt），
+     * 回退用 GBK 解码。
+     * 注意：不能用 {@code new String(bytes, UTF_8)} 后捕获异常做兜底 —— 该构造器对非法字节
+     * 只会替换成 {@code �} 而<b>不会</b>抛异常，导致 GBK 文件被解成满屏乱码且永不回退。
+     * 这里改用 {@link CharsetDecoder} 并设置 {@code REPORT} 错误动作，才能感知解码失败。
+     *
+     * @param bytes 文件字节
+     * @return 解码后的文本；UTF-8 和 GBK 都无法解码时抛 {@link BusinessException}
+     */
+    private String decodeText(byte[] bytes) {
+        try {
+            return strictDecode(bytes, StandardCharsets.UTF_8);
+        } catch (CharacterCodingException utf8Error) {
+            try {
+                return strictDecode(bytes, Charset.forName("GBK"));
+            } catch (CharacterCodingException gbkError) {
+                throw new BusinessException(ErrorCode.OPERATION_ERROR, "无法识别的文本文件编码，请使用 UTF-8 或 GBK 编码");
+            }
+        }
+    }
+
+    /**
+     * 按指定字符集严格解码，遇非法字节抛 {@link CharacterCodingException}。
+     */
+    private String strictDecode(byte[] bytes, Charset charset) throws CharacterCodingException {
+        CharsetDecoder decoder = charset.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT);
+        // ByteBuffer 包装不复制底层数组，避免大文件重复拷贝
+        return decoder.decode(ByteBuffer.wrap(bytes)).toString();
     }
 
     /**
@@ -706,13 +824,39 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
         if (appId <= 0) {
             return false;
         }
-        // 先删除关联的对话历史
+        // 先删除关联的对话历史，并清理该应用附件（含 COS 上的聊天图片）
         try {
+            List<AppAttachment> attachments = appAttachmentService.listByAppId(appId);
+            // COS 清理列表必须在删附件表之前算出来：逻辑删除后 countByUserIdAndUrl 查不到
+            // 已删的记录，会把"仍被别处引用"的对象误判成只剩这一处。同一用户同一 URL
+            // 多条引用（同一张图重复上传）时保留对象，只有最后一条引用被删时才清 COS。
+            List<String> urlsToDelete = new ArrayList<>();
+            if (CollUtil.isNotEmpty(attachments)) {
+                for (AppAttachment attachment : attachments) {
+                    String url = attachment.getUrl();
+                    if (StrUtil.isBlank(url)) {
+                        continue;
+                    }
+                    if (appAttachmentService.countByUserIdAndUrl(attachment.getUserId(), url) <= 1) {
+                        urlsToDelete.add(url);
+                    }
+                }
+            }
             chatHistoryService.deleteByAppId(appId);
             chatHistoryOriginalService.deleteByAppId(appId);
+            appAttachmentService.deleteByAppId(appId);
+            // 清理 COS 上的图片附件，避免对象存储残留
+            for (String url : urlsToDelete) {
+                try {
+                    cosManager.deleteObjectByUrl(url);
+                } catch (Exception e) {
+                    log.warn("清理附件 COS 对象失败，不影响应用删除。appId: {}, url: {}, 原因: {}",
+                            appId, url, e.toString());
+                }
+            }
         } catch (Exception e) {
             // 记录日志但不阻止应用删除
-            log.error("删除应用关联对话历史失败: {}", e.getMessage());
+            log.error("删除应用关联数据失败: {}", e.getMessage());
         }
         // 删除应用
         return super.removeById(id);

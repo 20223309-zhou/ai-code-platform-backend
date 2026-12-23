@@ -9,7 +9,9 @@ import com.ai.codeplatform.ai.model.message.ToolRequestMessage;
 import com.ai.codeplatform.config.ChatHistoryReplayProperties;
 import com.ai.codeplatform.exception.BusinessException;
 import com.ai.codeplatform.exception.ErrorCode;
+import com.ai.codeplatform.model.entity.AppAttachment;
 import com.ai.codeplatform.model.enums.ChatHistoryMessageTypeEnum;
+import com.ai.codeplatform.service.AppAttachmentService;
 import com.mybatisflex.core.query.QueryWrapper;
 import com.mybatisflex.spring.service.impl.ServiceImpl;
 import com.ai.codeplatform.model.entity.ChatHistoryOriginal;
@@ -34,7 +36,9 @@ import org.springframework.stereotype.Service;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 
 /**
@@ -59,6 +63,9 @@ public class ChatHistoryOriginalServiceImpl extends ServiceImpl<ChatHistoryOrigi
 
     @Resource
     private ChatHistoryReplayProperties chatHistoryReplayProperties;
+
+    @Resource
+    private AppAttachmentService appAttachmentService;
 
     /**
      * token 估算器。底层是 jtokkit 的 o200k 真 BPE 分词（经 langchain4j-open-ai 传递引入）。
@@ -260,6 +267,12 @@ public class ChatHistoryOriginalServiceImpl extends ServiceImpl<ChatHistoryOrigi
             return Collections.emptyList();
         }
 
+        // 2.1 附件正文的 token 开销。
+        //     message JSON 里只剩附件引用（文件名/类型），正文在 app_attachment.content。
+        //     若只按 message 估算预算，会把带大附件的 user 消息严重低估，回放时反而撑爆上下文。
+        //     这里批量取一次，按 chatHistoryOriginalId 归组，算进 user 条目。
+        Map<Long, Integer> attachmentTokens = buildAttachmentTokenMap(asc);
+
         // 3. 线性分块：连续的同类型记录归为一个块。
         //    并行 tool_calls 会写成 reqA,reqB,reqC,resA,resB,resC，因此块 = 一批。
         List<Block> blocks = new ArrayList<>();
@@ -343,7 +356,7 @@ public class ChatHistoryOriginalServiceImpl extends ServiceImpl<ChatHistoryOrigi
             }
         }
         for (Item item : keptUserAi) {
-            item.tokens = tokensOf(item.records);
+            item.tokens = tokensOf(item.records) + attachmentTokensOf(item, attachmentTokens);
         }
 
         // 7. user/ai 自身就超预算的极端情况：从最老往新裁，首轮 user 保底
@@ -371,6 +384,7 @@ public class ChatHistoryOriginalServiceImpl extends ServiceImpl<ChatHistoryOrigi
         List<Item> keptTools = new ArrayList<>();
         for (int k = toolCandidates.size() - 1; k >= 0; k--) {
             Item item = toolCandidates.get(k);
+            // 工具条目只会出现在 user 之后，附件 token 已算进所属 user，条目本身不含附件
             int cost = tokensOf(item.records);
             if (used + cost > budget) {
                 log.debug("历史回放达到 token 预算 {}，停止回填更早的工具记录", budget);
@@ -421,6 +435,62 @@ public class ChatHistoryOriginalServiceImpl extends ServiceImpl<ChatHistoryOrigi
         int total = 0;
         for (ChatHistoryOriginal record : records) {
             total += estimateTokens(record.getMessage());
+        }
+        return total;
+    }
+
+    /**
+     * 批量估算回放窗口内 user 消息的附件正文 token 开销。
+     * <p>
+     * message JSON 只存附件引用，正文在 app_attachment.content。若预算估算不把正文算进去，
+     * 带大附件的 user 消息会被严重低估，回放时反而撑爆上下文。这里一次批量查表后按
+     * chatHistoryOriginalId 归组，避免 N+1。
+     *
+     * @param records 回放窗口内的记录（已过滤、id 正序）
+     * @return chatHistoryOriginalId -> 附件正文估算 token
+     */
+    private Map<Long, Integer> buildAttachmentTokenMap(List<ChatHistoryOriginal> records) {
+        List<Long> userIds = new ArrayList<>();
+        for (ChatHistoryOriginal record : records) {
+            if (typeOf(record) == ChatHistoryMessageTypeEnum.USER && record.getId() != null) {
+                userIds.add(record.getId());
+            }
+        }
+        if (userIds.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        Map<Long, Integer> tokenMap = new HashMap<>();
+        try {
+            for (AppAttachment attachment : appAttachmentService.listByChatHistoryOriginalIds(userIds)) {
+                // 图片按 URL 计（不计图像本身的视觉 token，保守估计即可），文本按正文计
+                String billable = "image".equals(attachment.getFileType())
+                        ? attachment.getUrl()
+                        : attachment.getContent();
+                if (StrUtil.isBlank(billable)) {
+                    continue;
+                }
+                tokenMap.merge(attachment.getChatHistoryOriginalId(), estimateTokens(billable), Integer::sum);
+            }
+        } catch (Exception e) {
+            // 估算失败退化为不计附件开销，不影响回放主流程
+            log.warn("回放附件 token 估算失败，按不含附件预算处理: {}", e.getMessage());
+        }
+        return tokenMap;
+    }
+
+    /**
+     * 取一个语义条目里 user 记录对应的附件 token 开销（AI 条目与工具条目返回 0）。
+     */
+    private int attachmentTokensOf(Item item, Map<Long, Integer> attachmentTokens) {
+        if (item.kind != ITEM_USER || attachmentTokens.isEmpty()) {
+            return 0;
+        }
+        int total = 0;
+        for (ChatHistoryOriginal record : item.records) {
+            Integer tokens = attachmentTokens.get(record.getId());
+            if (tokens != null) {
+                total += tokens;
+            }
         }
         return total;
     }
@@ -492,8 +562,10 @@ public class ChatHistoryOriginalServiceImpl extends ServiceImpl<ChatHistoryOrigi
             switch (messageTypeEnum) {
                 case USER -> {
                     // 用户消息可能是多模态的（文本 + 图片），需要还原成 Content 列表，
-                    // 否则图片会退化成一串 JSON 文本，模型看不到图
-                    List<Content> contents = deserializeContents(history.getMessage());
+                    // 否则图片会退化成一串 JSON 文本，模型看不到图。
+                    // 优先按附件表还原（chatHistoryOriginalId 关联）：历史附件全文已从
+                    // message JSON 中剥离，只剩引用，所以不能只靠 JSON 就地读。
+                    List<Content> contents = deserializeUserMessage(history);
                     if (contents.isEmpty()) {
                         buffer.add(UserMessage.from(history.getMessage()));
                     } else {
@@ -538,7 +610,61 @@ public class ChatHistoryOriginalServiceImpl extends ServiceImpl<ChatHistoryOrigi
     }
 
     /**
-     * 将入库时序列化的多模态消息 JSON 还原为 Content 列表。
+     * 还原一条 user 消息为 Content 列表。
+     * <p>
+     * 新数据（附件留痕后）：message JSON 只保留用户原话 + 附件引用（文件名/类型），
+     * 附件全文（文本）在 {@code app_attachment.content}，按 {@code chatHistoryOriginalId}
+     * 反查还原。这样 chat_history 行不再被附件正文撑大，也避免回放时同一份内容重复计费。
+     * <p>
+     * 旧数据（附件留痕前）：message JSON 里直接内联了附件全文，附件表无记录，
+     * 退回 {@link #deserializeContents(String)} 按旧格式解析。
+     *
+     * @param history 一条 user 类型的原始历史记录
+     * @return 还原后的 Content 列表；无法还原时返回空列表（调用方退回纯文本）
+     */
+    private List<Content> deserializeUserMessage(ChatHistoryOriginal history) {
+        if (history == null) {
+            return Collections.emptyList();
+        }
+        String message = history.getMessage();
+        if (StrUtil.isBlank(message) || !JSONUtil.isJsonArray(message)) {
+            return Collections.emptyList();
+        }
+        List<AppAttachment> attachments = history.getId() == null
+                ? Collections.emptyList()
+                : appAttachmentService.listByChatHistoryOriginalId(history.getId());
+        if (attachments.isEmpty()) {
+            // 旧数据：附件全文仍内联在 JSON 里
+            return deserializeContents(message);
+        }
+        List<Content> contents = new ArrayList<>();
+        // 1. 用户原话：JSON 中第一条（也是唯一一条）type=text 且带 text 的内容
+        for (Object item : JSONUtil.parseArray(message)) {
+            if (!(item instanceof JSONObject contentMap)) {
+                continue;
+            }
+            if ("text".equals(contentMap.getStr("type"))) {
+                String text = contentMap.getStr("text");
+                if (StrUtil.isNotBlank(text)) {
+                    contents.add(new TextContent(text));
+                }
+            }
+        }
+        // 2. 附件：按附件表还原，图片走 URL，文本用入库的内容
+        for (AppAttachment attachment : attachments) {
+            if ("image".equals(attachment.getFileType())) {
+                if (StrUtil.isNotBlank(attachment.getUrl())) {
+                    contents.add(new ImageContent(attachment.getUrl()));
+                }
+            } else if (StrUtil.isNotBlank(attachment.getContent())) {
+                contents.add(new TextContent(attachment.getContent()));
+            }
+        }
+        return contents;
+    }
+
+    /**
+     * 将入库时序列化的多模态消息 JSON 还原为 Content 列表（旧格式兼容）。
      * 序列化格式见 AppServiceImpl#chatToGenCode：
      * 文本 {"type":"text","text":"..."}、图片 {"type":"image","mimeType":"...","url":"..."}、
      * 文档 {"type":"md","text":"..."}
