@@ -171,7 +171,7 @@ public class AiCodeGeneratorFacade {
      * 只做粗粒度归类，不拼接原始 message 全文：上游 message 常含请求 URL、鉴权头片段、
      * 内网地址，直接把全文透给前端既难看也有泄露风险。
      */
-    private String describeModelError(Throwable error) {
+    public static String describeModelError(Throwable error) {
         if (error == null) {
             return "模型服务暂时不可用，请稍后重试";
         }

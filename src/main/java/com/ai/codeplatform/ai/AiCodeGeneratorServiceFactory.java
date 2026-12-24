@@ -93,6 +93,21 @@ public class AiCodeGeneratorServiceFactory {
             .build();
 
     /**
+     * 换方案时失效该 appId 的本地服务与记忆缓存，
+     * 使下一轮重建 AiService 时从清空后的 Redis / DB 重新加载上下文。
+     */
+    public void evictAppCache(long appId) {
+        memoryCache.invalidate(appId);
+        String prefix = appId + "_";
+        List<String> keys = serviceCache.asMap().keySet().stream()
+                .filter(key -> key.startsWith(prefix))
+                .toList();
+        if (!keys.isEmpty()) {
+            serviceCache.invalidateAll(keys);
+        }
+    }
+
+    /**
      * 根据 appId 获取服务（带缓存）这个方法是为了兼容历史逻辑
      */
     public AiCodeGeneratorService getAiCodeGeneratorService(long appId) {

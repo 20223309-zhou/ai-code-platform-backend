@@ -4,6 +4,7 @@ import cn.hutool.core.bean.BeanUtil;
 import cn.hutool.core.io.FileUtil;
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.json.JSONUtil;
+import com.ai.codeplatform.ai.AiCodeGeneratorServiceFactory;
 import com.ai.codeplatform.ai.AppPlanService;
 import com.ai.codeplatform.ai.model.plan.AppPlan;
 import com.ai.codeplatform.ai.model.plan.PlanListResult;
@@ -46,7 +47,12 @@ import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.web.bind.annotation.*;
 import com.ai.codeplatform.model.entity.App;
 import com.ai.codeplatform.model.entity.AppAttachment;
+import com.ai.codeplatform.model.entity.ChatHistory;
+import com.ai.codeplatform.model.entity.ChatHistoryOriginal;
+import com.ai.codeplatform.model.enums.ChatHistoryMessageTypeEnum;
+import com.ai.codeplatform.service.ChatHistoryService;
 import com.ai.codeplatform.service.ChatHistoryOriginalService;
+import dev.langchain4j.store.memory.chat.ChatMemoryStore;
 import org.springframework.web.multipart.MultipartFile;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -115,6 +121,15 @@ public class AppController {
 
     @Resource
     private ChatHistoryOriginalService chatHistoryOriginalService;
+
+    @Resource
+    private ChatHistoryService chatHistoryService;
+
+    @Resource
+    private ChatMemoryStore chatMemoryStore;
+
+    @Resource
+    private AiCodeGeneratorServiceFactory aiCodeGeneratorServiceFactory;
 
     @Resource
     private AppResourceCleaner appResourceCleaner;
@@ -456,7 +471,32 @@ public class AppController {
             throw new BusinessException(ErrorCode.NO_AUTH_ERROR);
         }
 
-        // 2. 清掉这个应用的所有生成目录
+        // 2. 重置对话上下文：先停掉可能仍在跑的旧生成，再清历史与 Redis 记忆
+        //    注意：保留 chat_history_original 的首条 user 消息作为附件继承锚点，
+        //    loadInheritedAttachments 依赖它按 chatHistoryOriginalId 找回首轮参考图/文档；
+        //    app.initPrompt 存在 app 表，不受影响，换方案仍能基于第一条提示词生成。
+        cancelGenerationManager.cancel(appId);
+        chatHistoryService.remove(QueryWrapper.create().eq(ChatHistory::getAppId, appId));
+        List<ChatHistoryOriginal> anchors = chatHistoryOriginalService.list(QueryWrapper.create()
+                .eq(ChatHistoryOriginal::getAppId, appId)
+                .eq(ChatHistoryOriginal::getMessageType, ChatHistoryMessageTypeEnum.USER.getValue())
+                .orderBy(ChatHistoryOriginal::getId, true)
+                .limit(0, 1));
+        Long anchorId = anchors.isEmpty() ? null : anchors.get(0).getId();
+        QueryWrapper originalDelete = QueryWrapper.create().eq(ChatHistoryOriginal::getAppId, appId);
+        if (anchorId != null) {
+            originalDelete.ne(ChatHistoryOriginal::getId, anchorId);
+        }
+        chatHistoryOriginalService.remove(originalDelete);
+        try {
+            chatMemoryStore.deleteMessages(appId);
+        } catch (Exception e) {
+            log.warn("换方案：清除 Redis 对话记忆失败，appId: {}, 原因: {}", appId, e.toString());
+        }
+        aiCodeGeneratorServiceFactory.evictAppCache(appId);
+        log.info("换方案：已清空应用 {} 的对话历史与记忆，保留首条 user 锚点 {}", appId, anchorId);
+
+        // 3. 清掉这个应用的所有生成目录
         //    不按 codeGenType 拼路径：用户可能切换过生成类型（html / multi_file / vue_project），
         //    只清当前类型会留下旧产物，新方案写文件时又撞上旧文件。
         //    目录名固定为 "{类型}_{appId}"，所以按最后一个下划线之后的部分精确匹配 appId。

@@ -9,6 +9,7 @@ import cn.hutool.core.util.StrUtil;
 import cn.hutool.json.JSONUtil;
 import com.ai.codeplatform.ai.AiCodeGenTypeRoutingService;
 import com.ai.codeplatform.ai.AiCodeGenTypeRoutingServiceFactory;
+import com.ai.codeplatform.ai.model.message.StreamErrorMessage;
 import com.ai.codeplatform.constant.AppConstant;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -484,12 +485,32 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
         saveAttachments(appId, pendingAttachments);
         // 11. 注册取消标志
         cancelGenerationManager.register(appId);
-        // 12. 调用 AI 生成代码（流式）
-        Flux<String> codeStream = aiCodeGeneratorFacade.generateAndSaveCodeStream(userMessage, codeGenTypeEnum, appId,modelName);
-        // 13. 收集 AI 响应内容并在完成后记录到对话历史
-        return streamHandlerExecutor
-                .doExecute(codeStream, chatHistoryService, chatHistoryOriginalService, appId, loginUser, codeGenTypeEnum)
-                .doFinally(signalType -> cancelGenerationManager.remove(appId));
+        try {
+            // 12. 调用 AI 生成代码（流式）
+            Flux<String> codeStream = aiCodeGeneratorFacade.generateAndSaveCodeStream(userMessage, codeGenTypeEnum, appId,modelName);
+            // 13. 收集 AI 响应内容并在完成后记录到对话历史
+            return streamHandlerExecutor
+                    .doExecute(codeStream, chatHistoryService, chatHistoryOriginalService, appId, loginUser, codeGenTypeEnum)
+                    .doFinally(signalType -> cancelGenerationManager.remove(appId));
+        } catch (Exception e) {
+            // 流建立之前就失败（如加载记忆 / Redis / 上游同步异常）：此时 JsonMessageStreamHandler
+            // 的 doOnComplete / doOnError 不会触发，本轮会缺 AI 行，导致前端补拉串到上一轮。
+            // 这里补写本轮 AI 失败记录，并返回标准 ERROR 帧，走与流中失败一致的前端链路。
+            cancelGenerationManager.remove(appId);
+            String reason = AiCodeGeneratorFacade.describeModelError(e);
+            log.error("代码生成流建立失败，appId: {}, 原因: {}", appId, reason, e);
+            String memoryText = "本次生成失败：" + reason;
+            String displayText = "> ⚠ " + memoryText;
+            try {
+                chatHistoryService.addChatMessage(appId, displayText,
+                        ChatHistoryMessageTypeEnum.AI.getValue(), loginUser.getId());
+                chatHistoryOriginalService.addOriginalChatMessage(appId, memoryText,
+                        ChatHistoryMessageTypeEnum.AI.getValue(), loginUser.getId());
+            } catch (Exception dbError) {
+                log.error("补写本轮失败记录失败，appId: {}", appId, dbError);
+            }
+            return Flux.just(JSONUtil.toJsonStr(new StreamErrorMessage("MODEL_ERROR", reason)));
+        }
     }
 
     /**
