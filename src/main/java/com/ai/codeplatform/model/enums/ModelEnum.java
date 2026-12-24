@@ -7,7 +7,7 @@ import lombok.Getter;
 public enum ModelEnum {
     GROK("grok","grok-4.7", "Grok-4.7"),
     DEEP_SEEK("deepseek","deepseek-flash", "DeepSeek-V4.1-Flash"),
-    CHAT_GPT("chatgpt","gpt-6.1-sol", "ChatGPT-6.1-Sol");
+    CHAT_GPT("chatgpt","gpt-6.2-sol", "ChatGPT-6.2-Sol");
 
     private final String provider;
     private final String modelName;
