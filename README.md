@@ -96,10 +96,12 @@
 ### AI 与生成
 
 - **生成类型自动路由**：由路由模型判断该产出单文件 HTML、多文件页面、Vue 工程还是 React 工程，用户也可手动指定
-- **多模态输入**：支持上传图片（识图取风格）与 txt / md 文本作为参考资料，也支持直接粘贴截图
+- **多模态输入**：支持上传图片（识图取风格、按参考图配色）与 txt / md 文本作为参考资料，也支持直接粘贴截图
+- **附件独立留痕**：图片与文本附件登记在 `app_attachment` 表，记录原始文件名、类型、大小与所属提示词；文本全文只存附件表，不塞进会话消息，历史行不会被撑大。上限：图片 5MB，文本 1MB（文本每轮随提示词发送，过大会撑爆上下文）
 - **流式输出**：生成过程逐段返回前端，包含思考过程与工具调用消息；支持**停止生成**（`StreamingHandle.cancel()` 在源头截断，同时终止计费）
 - **方案预选**：需求存在设计分歧时，先生成多套设计方案供选择，需求明确则直接进入生成；方案由独立的轻量模型产出，与代码生成主模型解耦，失败或超时自动降级，不阻断主流程
-- **会话记忆**：基于 Redis 的多轮上下文，历史回放按 token 预算裁剪，压缩后仍保留关键约束
+- **方案阶段也识图**：方案预选同样支持参考图与文档；换方案时按 `appId` 继承首条消息的附件，避免"按上传图片配色"变成悬空要求；方案阶段的临时图片落在 `plan_photo/`，由定时任务按对象年龄（默认 2 小时）清理
+- **会话记忆**：基于 Redis 的多轮上下文，历史回放按 token 预算裁剪，压缩后仍保留关键约束；回放时用「会话历史 + 附件表」还原多模态消息
 
 ### RAG 知识库
 
@@ -122,6 +124,8 @@
 - 模板广场与模板复用
 - **公告中心**：进站弹最新未读，侧边栏常驻入口可回看全部可见公告并清红点；前端会话内共享一份数据（60 秒失效），后端可见公告走 Redis 缓存（30 分钟 TTL），发布 / 编辑 / 下线时主动失效
 - **签到与积分**：每日签到累计积分并记录连续天数，积分商城可兑换生成额度，积分流水可查
+- **数据级联**：删除应用或用户时级联清理对话历史、附件记录与 COS 对象（封面、聊天图片、用户头像）；
+  数据库删除在事务内完成，文件与 COS 清理放在事务提交后，避免不可回滚的操作污染事务
 - **主题系统**：4 套主题（石墨专业 / 终端青 / 温润中性 / 瑞士排版），CSS 变量数据驱动，圆角、阴影、过渡随主题一起变
 - VIP 等级与使用额度控制
 - 管理后台：用户、应用、对话、公告、日志管理与数据统计可视化
@@ -166,12 +170,13 @@ ai-code-platform-backend/
 │  ├─ core/         # 代码生成、解析、保存、构建
 │  ├─ exception/    # 异常与错误码
 │  ├─ generator/    # 代码生成器
-│  ├─ manager/      # COS、生成任务取消等
+│  ├─ manager/      # COS、生成任务取消、应用资源清理等
 │  ├─ mapper/       # 数据访问层
 │  ├─ model/        # DTO / Entity / VO
 │  ├─ rag/          # 分割器（Vue / React / HTML / JS）、文档加载、检索器
 │  ├─ ratelimiter/  # 限流
 │  ├─ service/      # 业务服务
+│  ├─ task/         # 定时任务（方案临时图片清理等）
 │  └─ utils/        # 工具类
 ├─ src/main/resources/
 │  ├─ application.yml / application-dev.yml / application-pro.yml
@@ -201,14 +206,18 @@ ai-code-platform-backend/
 CREATE DATABASE ai_code_platform DEFAULT CHARACTER SET utf8mb4;
 ```
 
-新库直接执行 `sql/create_table.sql`（已包含公告与积分表）；已有库按日期顺序执行 `sql/` 下的增量脚本：
+新库执行 `sql/create_table.sql`（含公告与积分表）后，再补一条 `sql/2026-12-23_add_app_attachment.sql`；
+已有库按日期顺序执行 `sql/` 下的全部增量脚本：
 
 ```text
 sql/2026-10-10_add_user_email.sql
 sql/2026-10-29_add_announcement.sql
 sql/2026-10-29_add_point_system.sql
 sql/2026-11-22_add_token_usage.sql
+sql/2026-12-23_add_app_attachment.sql
 ```
+
+其中 `2026-12-23_add_app_attachment.sql` 是附件功能的前置表，缺失会直接导致上传附件失败。
 
 ### 2. 启动后端
 
@@ -275,8 +284,8 @@ npm run build
 | 控制器 | 职责 |
 | --- | --- |
 | `UserController` | 注册、登录（图形验证码 / GitHub OAuth）、个人信息、VIP 等级与额度 |
-| `AppController` | 应用创建、AI 对话生成（含 `useRag`）、取消生成、下载、部署、模板复用、方案预选 |
-| `ChatHistoryController` | 对话历史查询 |
+| `AppController` | 应用创建、AI 对话生成（含 `useRag` 与附件上传）、取消生成、下载、部署、模板复用、方案预选（`/chat/plan`，支持 `appId` 继承附件）与换方案（`/chat/restart/{appId}`） |
+| `ChatHistoryController` | 对话历史查询（返回剥离附件全文的 `ChatHistoryVO`）、单个附件详情 `GET /attachment/{id}/content` |
 | `AnnouncementController` | 用户端可见公告（免登录）、管理端公告增删改查与发布 |
 | `PointController` | 积分账户、每日签到、商城商品、兑换生成额度、积分流水 |
 | `StatisticsController` | 创作趋势、成功率、活跃用户等统计数据 |
