@@ -363,8 +363,8 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
         // 附件留痕用的待写入记录，等第 10 步拿到用户消息行 id 后再回填关联并落库
         List<AppAttachment> pendingAttachments = new ArrayList<>();
         // 7.1 方案阶段已上传、需复用的图片：服务端复制一份到长期目录后复用，不重复上传。
-        //     为什么不能直接引用 plan_photo/ 的地址：该前缀由 PlanPhotoCleanupTask 每 20 分钟
-        //     全量清理，而附件需要长期可读；因此先复制到 chat_photo/{userId}/，再引用新地址。
+        //     为什么不能直接引用 plan_photo/ 的地址：该前缀由 PlanPhotoCleanupTask 按对象年龄
+        //     （默认 2 小时）清理，而附件需要长期可读；因此先复制到 chat_photo/{userId}/ 再引用。
         if (imageUrls != null) {
             // 复用 URL 来自客户端，必须校验：只接受本站 COS 且落在该用户自己的 plan_photo 目录下，
             // 否则可被用来注入任意外链（SSRF）或引用他人图片。

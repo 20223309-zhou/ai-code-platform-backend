@@ -72,16 +72,17 @@ public class CosManager {
     }
 
     /**
-     * 列出某前缀下的所有对象键。
+     * 列出某前缀下的所有对象（含键与最后修改时间）。
      *
      * 用于定时清理：COS 的 list 单次最多 1000 条，由 marker 驱动分页，
-     * 必须循环到 isTruncated 为 false 才不会漏删。
+     * 必须循环到 isTruncated 为 false 才不会漏删。返回整个对象摘要而不是仅键，
+     * 是因为清理需要按 lastModified 判断年龄，避免误删刚上传、仍在被引用的对象。
      *
      * @param prefix 对象键前缀，例如 {@code "plan_photo/"}
-     * @return 全部对象键；查询失败时抛出，交由调用方决定是否保留现场
+     * @return 全部对象摘要；查询失败时抛出，交由调用方决定是否保留现场
      */
-    public List<String> listObjectKeys(String prefix) {
-        List<String> keys = new ArrayList<>();
+    public List<COSObjectSummary> listObjects(String prefix) {
+        List<COSObjectSummary> objects = new ArrayList<>();
         String marker = null;
         while (true) {
             ListObjectsRequest request = new ListObjectsRequest()
@@ -92,9 +93,7 @@ public class CosManager {
                 request.setMarker(marker);
             }
             ObjectListing listing = cosClient.listObjects(request);
-            for (COSObjectSummary summary : listing.getObjectSummaries()) {
-                keys.add(summary.getKey());
-            }
+            objects.addAll(listing.getObjectSummaries());
             if (!listing.isTruncated()) {
                 break;
             }
@@ -104,7 +103,7 @@ public class CosManager {
                 break;
             }
         }
-        return keys;
+        return objects;
     }
 
     /**
@@ -127,8 +126,8 @@ public class CosManager {
     /**
      * 把 COS 对象复制到新键（不改动源对象）。
      *
-     * 用于把方案阶段的临时图片转存为长期留存：plan_photo/ 下的对象会被定时清理，
-     * 而生成阶段的附件留痕需要长期可用，因此复用 URL 前先复制一份到 chat_photo/。
+     * 用于把方案阶段的临时图片转存为长期留存：plan_photo/ 下的对象会按年龄被定时清理，
+     * 而生成阶段的附件留痕需要长期可用，因此引用前先复制一份到 chat_photo/。
      *
      * @param sourceKey      源对象键
      * @param destinationKey 目标对象键
