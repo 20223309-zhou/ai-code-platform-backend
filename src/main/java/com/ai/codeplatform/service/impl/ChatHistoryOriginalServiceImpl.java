@@ -166,6 +166,25 @@ public class ChatHistoryOriginalServiceImpl extends ServiceImpl<ChatHistoryOrigi
         return this.remove(queryWrapper);
     }
 
+    @Override
+    public List<AppAttachment> listFirstUserMessageAttachments(Long appId) {
+        if (appId == null || appId <= 0) {
+            return Collections.emptyList();
+        }
+        // 首条 user 消息 = id 最小的那条。用 id 而非时间戳排序：雪花 id 严格递增，
+        // 时间戳在批量插入时可能相同，排序不稳定。
+        QueryWrapper firstUserWrapper = QueryWrapper.create()
+                .eq(ChatHistoryOriginal::getAppId, appId)
+                .eq(ChatHistoryOriginal::getMessageType, ChatHistoryMessageTypeEnum.USER.getValue())
+                .orderBy(ChatHistoryOriginal::getId, true)
+                .limit(0, 1);
+        List<ChatHistoryOriginal> firstUserList = this.list(firstUserWrapper);
+        if (CollUtil.isEmpty(firstUserList)) {
+            return Collections.emptyList();
+        }
+        return appAttachmentService.listByChatHistoryOriginalId(firstUserList.get(0).getId());
+    }
+
     /**
      * 加载原始对话历史到内存（推荐入口）。
      * 走配置的 token 预算策略，保证回放窗口内一定包含 user / ai 语义主线。

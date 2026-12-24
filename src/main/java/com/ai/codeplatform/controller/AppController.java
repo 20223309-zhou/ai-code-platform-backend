@@ -44,6 +44,8 @@ import org.springframework.http.MediaType;
 import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.web.bind.annotation.*;
 import com.ai.codeplatform.model.entity.App;
+import com.ai.codeplatform.model.entity.AppAttachment;
+import com.ai.codeplatform.service.ChatHistoryOriginalService;
 import org.springframework.web.multipart.MultipartFile;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -69,8 +71,18 @@ import java.util.stream.Collectors;
 public class AppController {
     private static final ThreadLocal<Boolean> threadLocal = new ThreadLocal<>();
 
-    /** 换方案时最多带几个"已看过"的方案标题给模型，太多会挤占 prompt 且容易让它混乱 */
+    /**
+     * 换方案时最多带几个"已看过"的方案给模型，太多会挤占 prompt 且容易让它混乱
+     */
     private static final int MAX_EXCLUDE_TITLES = 8;
+
+    /**
+     * 单条「需避开的方向」最大长度。
+     *
+     * 前端会把标题连同布局/设计意图一起传进来（形如「卡片流式（布局：单列滚动；意图：移动优先）」），
+     * 只给标题时模型不知道要避开的是哪种结构，只能靠猜；但整段不设上限又会挤占 prompt。
+     */
+    private static final int MAX_EXCLUDE_ENTRY_CHARS = 160;
 
     /** 方案阶段拼接「参考文档」的最大字符数：方案只需知道产品/模块轮廓，全文会撑爆上下文 */
     private static final int MAX_PLAN_DOC_CHARS = 6000;
@@ -99,6 +111,9 @@ public class AppController {
 
     @Resource
     private AppPlanService appPlanService;
+
+    @Resource
+    private ChatHistoryOriginalService chatHistoryOriginalService;
 
     /**
      * 下载应用代码
@@ -176,28 +191,33 @@ public class AppController {
     @RateLimit(limitType = RateLimitType.USER, rate = 20, rateInterval = 60, message = "方案生成过于频繁，请稍后再试")
     @PostMapping(value = "/chat/plan", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     public BaseResponse<AppPlanResultVO> generateAppPlan(@RequestParam String initPrompt,
+                                                         @RequestParam(required = false) Long appId,
                                                          @RequestParam(required = false) List<String> excludeTitles,
                                                          @RequestPart(value = "files", required = false) MultipartFile[] files,
                                                          HttpServletRequest request) {
         if (StrUtil.isBlank(initPrompt)) {
             throw new BusinessException(ErrorCode.PARAMS_ERROR, "应用描述不能为空");
         }
-        // 纯问候/测试输入不必打扰模型：直接按「与页面无关」返回，前端会弹确认而不是方案选择
-        // 注意：带附件时不再短路（用户可能上传了参考图/文档），交给模型看图后再判断
+        User loginUser = userService.getLoginUser(request);
+        // 换方案场景：前端不会再上传一次参考图/文档，按 appId 把首次创建时那批附件取回来。
+        // 必须是本人的应用，否则会借道读取他人上传的文档内容。
+        List<AppAttachment> inheritedAttachments = loadInheritedAttachments(appId, loginUser);
         boolean hasFiles = files != null && files.length > 0;
-        if (!hasFiles) {
+        boolean hasInherited = !inheritedAttachments.isEmpty();
+        // 纯问候/测试输入不必打扰模型：直接按「与页面无关」返回，前端会弹确认而不是方案选择
+        // 注意：带附件（含换方案继承的附件）时不短路，用户可能上传了参考图/文档，交给模型判断
+        if (!hasFiles && !hasInherited) {
             AppPlanResultVO smallTalk = buildSmallTalkResult(initPrompt);
             if (smallTalk != null) {
                 return ResultUtils.success(smallTalk);
             }
         }
-        User loginUser = userService.getLoginUser(request);
         PlanListResult result;
         List<PlanImageVO> planImages;
         try {
             // 附件处理：图片先落 COS 拿 URL（供多模态 + 生成阶段复用），文本解码后截断进提示词
             List<Content> contents = new ArrayList<>();
-            contents.add(new TextContent(buildPlanPrompt(initPrompt, excludeTitles, files)));
+            contents.add(new TextContent(buildPlanPrompt(initPrompt, excludeTitles, files, inheritedAttachments)));
             planImages = new ArrayList<>();
             if (hasFiles) {
                 for (MultipartFile file : files) {
@@ -207,6 +227,12 @@ public class AppController {
                         contents.add(new ImageContent(url));
                         planImages.add(new PlanImageVO(url, file.getOriginalFilename()));
                     }
+                }
+            }
+            // 继承的图片直接引用已有 COS 地址：它们已经是长期对象（chat_photo/），不需要再传一次
+            for (AppAttachment attachment : inheritedAttachments) {
+                if ("image".equals(attachment.getFileType()) && StrUtil.isNotBlank(attachment.getUrl())) {
+                    contents.add(new ImageContent(attachment.getUrl()));
                 }
             }
             result = appPlanService.generatePlans(contents);
@@ -242,59 +268,137 @@ public class AppController {
     }
 
     /**
+     * 换方案时取回首次创建时那批附件。
+     *
+     * 为什么需要：/chat/plan 是 stateless 的，但换方案时前端手里的 File 早已丢弃，
+     * 用户也不会重新上传。若不取回，提示词里「根据我上传的 md 文档和图片配色」就是悬空引用，
+     * 模型既看不到文档也看不到配色，只能瞎猜。
+     *
+     * 只取首条 user 消息的附件：那是应用原始需求所在的轮次，后续对话追加的附件不属于初始需求。
+     *
+     * @param appId     传入的应用 ID；首次创建方案时为 null
+     * @param loginUser 当前登录用户，用于归属校验
+     * @return 首条用户消息的附件；无 appId、非本人应用、或该应用无附件时返回空列表
+     */
+    private List<AppAttachment> loadInheritedAttachments(Long appId, User loginUser) {
+        if (appId == null || appId <= 0) {
+            return List.of();
+        }
+        App app = appService.getById(appId);
+        if (app == null) {
+            // 静默忽略：换方案拿不到附件只是方案质量下降，不该让整个请求失败
+            log.warn("换方案：应用不存在，跳过附件继承，appId: {}", appId);
+            return List.of();
+        }
+        if (!app.getUserId().equals(loginUser.getId())
+                && !UserConstant.ADMIN_ROLE.equals(loginUser.getUserRole())) {
+            // 明确报错而不是静默忽略：这是越权访问他人附件，必须让调用方知道
+            throw new BusinessException(ErrorCode.NO_AUTH_ERROR, "无权访问该应用的附件");
+        }
+        List<AppAttachment> attachments = chatHistoryOriginalService.listFirstUserMessageAttachments(appId);
+        if (attachments.isEmpty()) {
+            return List.of();
+        }
+        log.info("换方案：继承首条消息的附件 {} 个，appId: {}", attachments.size(), appId);
+        return attachments;
+    }
+
+    /**
      * 构建方案阶段的用户提示词。
      *
-     * 把「已看过的方案」和「上传的参考文档（截断）」拼进提示词。
+     * 拼三部分：已看过的方案方向、上传/继承的参考文档（截断）、以及让模型知道还有几张参考图。
      * 文档要截断：方案阶段只需要知道大致是什么产品、有哪些模块，不需要全文保真，
      * 全量拼入会把上下文撑爆（见 MAX_PLAN_DOC_CHARS）。
      *
-     * @param initPrompt    用户原始描述
-     * @param excludeTitles 已看过的方案标题（换方案时传）
-     * @param files         上传的附件（只取文本附件，图片另走多模态）
+     * @param initPrompt           用户原始描述
+     * @param excludeTitles        已看过的方案标题（换方案时传）
+     * @param files                本次上传的附件（只取文本附件，图片另走多模态）
+     * @param inheritedAttachments 换方案时从首条消息继承的附件（文本截断拼接，图片另走多模态）
      */
-    private String buildPlanPrompt(String initPrompt, List<String> excludeTitles, MultipartFile[] files) {
+    private String buildPlanPrompt(String initPrompt, List<String> excludeTitles,
+                                   MultipartFile[] files, List<AppAttachment> inheritedAttachments) {
         String prompt = initPrompt.trim();
+        // 1. 避开已看过的方向：同时给标题和该方案的结构描述，否则模型只知道"不要仪表盘式"，
+        //    却不知道要避开的是哪种布局，容易换个名字给出同一套结构。
         if (excludeTitles != null && !excludeTitles.isEmpty()) {
             String joined = excludeTitles.stream()
                     .filter(StrUtil::isNotBlank)
                     .map(String::trim)
+                    .map(entry -> StrUtil.maxLength(entry, MAX_EXCLUDE_ENTRY_CHARS))
                     .distinct()
                     .limit(MAX_EXCLUDE_TITLES)
-                    .collect(Collectors.joining("、"));
+                    .collect(Collectors.joining("\n- "));
             if (StrUtil.isNotBlank(joined)) {
-                prompt = prompt + "\n\n【本次需避开的方向】\n" + joined
-                        + "\n以上方向用户已经看过或已经采用过，请给出布局结构与交互模式明显不同的新方案。";
+                prompt = prompt + "\n\n【本次需避开的方向】\n- " + joined
+                        + "\n以上方向用户已经看过或已经采用过，请给出布局结构与交互模式明显不同的新方案。"
+                        + "\n判断标准：把两个方案的配色都换成同一种，仍能一眼看出结构不同，才算真正避开。";
             }
         }
-        // 拼接上传的参考文档（纯文本附件），按字符数截断
+        // 2. 参考文档：本次上传的 + 换方案继承的，合计不超过 MAX_PLAN_DOC_CHARS
+        StringBuilder docSection = new StringBuilder();
+        int[] remaining = {MAX_PLAN_DOC_CHARS};
         if (files != null && files.length > 0) {
-            StringBuilder docSection = new StringBuilder();
-            int remaining = MAX_PLAN_DOC_CHARS;
             for (MultipartFile file : files) {
-                if (remaining <= 0) {
+                if (remaining[0] <= 0) {
                     break;
                 }
                 if (!TextAttachmentUtils.isTextFile(file)) {
                     continue;
                 }
-                String text = TextAttachmentUtils.readText(file);
-                if (StrUtil.isBlank(text)) {
-                    continue;
-                }
-                String name = file.getOriginalFilename() != null ? file.getOriginalFilename() : "参考文档";
-                if (text.length() > remaining) {
-                    text = text.substring(0, remaining) + "\n...(文档过长，已截断)";
-                    remaining = 0;
-                } else {
-                    remaining -= text.length();
-                }
-                docSection.append("\n\n【用户上传的参考文档：").append(name).append("】\n").append(text);
-            }
-            if (docSection.length() > 0) {
-                prompt = prompt + docSection;
+                appendDocSection(docSection, remaining,
+                        file.getOriginalFilename() != null ? file.getOriginalFilename() : "参考文档",
+                        TextAttachmentUtils.readText(file));
             }
         }
+        if (inheritedAttachments != null && !inheritedAttachments.isEmpty()) {
+            for (AppAttachment attachment : inheritedAttachments) {
+                if (remaining[0] <= 0) {
+                    break;
+                }
+                // 图片不拼正文，它由调用方以 ImageContent 送进多模态消息
+                if ("image".equals(attachment.getFileType())) {
+                    continue;
+                }
+                appendDocSection(docSection, remaining,
+                        StrUtil.isNotBlank(attachment.getFileName()) ? attachment.getFileName() : "参考文档",
+                        attachment.getContent());
+            }
+        }
+        if (docSection.length() > 0) {
+            prompt = prompt + docSection;
+        }
+        // 3. 明确告诉模型本次有几张参考图：它看不到图的数量信息时，
+        //    容易在方案里忽略"按图片配色"这条要求
+        List<AppAttachment> images = inheritedAttachments == null ? List.of()
+                : inheritedAttachments.stream()
+                .filter(a -> "image".equals(a.getFileType()))
+                .toList();
+        if (!images.isEmpty()) {
+            prompt = prompt + "\n\n【本次参考图】用户提供了 " + images.size()
+                    + " 张参考图，配色与视觉风格必须与之一致。";
+        }
         return prompt;
+    }
+
+    /**
+     * 追加一段参考文档，按剩余额度截断。
+     *
+     * @param docSection 文档段落缓冲
+     * @param remaining  剩余可用字符数（单元素数组，便于在方法内扣减）
+     * @param name       展示用文档名
+     * @param text       文档正文
+     */
+    private void appendDocSection(StringBuilder docSection, int[] remaining, String name, String text) {
+        if (StrUtil.isBlank(text) || remaining[0] <= 0) {
+            return;
+        }
+        if (text.length() > remaining[0]) {
+            text = text.substring(0, remaining[0]) + "\n...(文档过长，已截断)";
+            remaining[0] = 0;
+        } else {
+            remaining[0] -= text.length();
+        }
+        docSection.append("\n\n【用户上传的参考文档：").append(name).append("】\n").append(text);
     }
 
     /**
