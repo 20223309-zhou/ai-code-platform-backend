@@ -11,6 +11,8 @@ import com.ai.codeplatform.model.entity.ChatHistory;
 import com.ai.codeplatform.model.entity.ChatHistoryOriginal;
 import com.ai.codeplatform.model.entity.User;
 import com.ai.codeplatform.model.enums.ChatHistoryMessageTypeEnum;
+import com.ai.codeplatform.utils.ChatHistoryDisplayCodec;
+import com.ai.codeplatform.utils.ChatHistoryDisplayCodec.DisplayBlock;
 import com.ai.codeplatform.service.ChatHistoryOriginalService;
 import com.ai.codeplatform.service.ChatHistoryService;
 import jakarta.annotation.Resource;
@@ -94,16 +96,19 @@ public class JsonMessageStreamHandler {
         // 检查点写入的那一行 chat_history 的 id：有它之后所有写入都走 update，保证一轮生成只有一条 AI 消息
         AtomicReference<Long> displayRowId = new AtomicReference<>();
         AtomicLong lastCheckpointAt = new AtomicLong(0);
+        // 按流到达顺序记录展示分段（thinking / content），随检查点与收尾一起落库；
+        // 只进展示表 chat_history，不进 chat_history_original，避免污染模型记忆
+        List<DisplayBlock> displayBlocks = new ArrayList<>();
         return originFlux
                 .map(chunk -> {
                     // 解析每个 JSON 消息块
                     return handleJsonMessageChunk(chunk, chatHistoryStringBuilder, aiResponseStringBuilder,
-                            originalChatHistoryList, seenToolNames, interrupted, errorReason);
+                            originalChatHistoryList, seenToolNames, interrupted, errorReason, displayBlocks);
                 })
                 .filter(StrUtil::isNotEmpty) // 过滤空字串
                 // 生成中按间隔把已生成文本落库，中断/刷新后能立刻看到断点内容
                 .doOnNext(chunk -> checkpointIfDue(chatHistoryService, appId, loginUser,
-                        chatHistoryStringBuilder, displayRowId, lastCheckpointAt))
+                        chatHistoryStringBuilder, displayBlocks, displayRowId, lastCheckpointAt))
                 .doOnComplete(() -> {
                     // 正常写完是 false；服务端主动取消（收到过哨兵）走这里时是 true
                     boolean wasInterrupted = interrupted.get();
@@ -111,7 +116,7 @@ public class JsonMessageStreamHandler {
                     // 模型失败时按「失败」落库：内容保留、末尾追加失败原因，不能当成正常写完
                     String partial = persistCollected(chatHistoryService, chatHistoryOriginalService,
                             appId, loginUser, originalChatHistoryList,
-                            chatHistoryStringBuilder, aiResponseStringBuilder,
+                            chatHistoryStringBuilder, aiResponseStringBuilder, displayBlocks,
                             wasInterrupted, failureReason, displayRowId);
                     if (wasInterrupted) {
                         aiCodeGeneratorServiceFactory.appendAssistantTextToMemory(appId, partial);
@@ -122,7 +127,7 @@ public class JsonMessageStreamHandler {
                     // 不在这里落库，已经生成的内容会随请求一起丢掉：重新进入会话只剩一条用户消息。
                     String partial = persistCollected(chatHistoryService, chatHistoryOriginalService,
                             appId, loginUser, originalChatHistoryList,
-                            chatHistoryStringBuilder, aiResponseStringBuilder,
+                            chatHistoryStringBuilder, aiResponseStringBuilder, displayBlocks,
                             true, null, displayRowId);
                     // langchain4j 只在响应完整结束时才把 AiMessage 写进 ChatMemory，
                     // 取消时补一条，否则同一会话里继续对话模型会完全不知道自己写到哪
@@ -156,8 +161,8 @@ public class JsonMessageStreamHandler {
      * 只在内容发生变化且有内容时才写；写失败只记日志，绝不影响生成。
      */
     private void checkpointIfDue(ChatHistoryService chatHistoryService, long appId, User loginUser,
-                                 StringBuilder displayText, AtomicReference<Long> displayRowId,
-                                 AtomicLong lastCheckpointAt) {
+                                 StringBuilder displayText, List<DisplayBlock> displayBlocks,
+                                 AtomicReference<Long> displayRowId, AtomicLong lastCheckpointAt) {
         long now = System.currentTimeMillis();
         if (now - lastCheckpointAt.get() < CHECKPOINT_INTERVAL_MS) {
             return;
@@ -168,10 +173,29 @@ public class JsonMessageStreamHandler {
         }
         lastCheckpointAt.set(now);
         try {
-            saveOrUpdateDisplay(chatHistoryService, appId, loginUser, content + STREAMING_SUFFIX, displayRowId);
+            // 检查点后缀只进 text 供前端识别「生成中…」，不污染 blocks
+            String saved = ChatHistoryDisplayCodec.encode(displayBlocks, content + STREAMING_SUFFIX);
+            saveOrUpdateDisplay(chatHistoryService, appId, loginUser, saved, displayRowId);
         } catch (Exception e) {
             log.warn("生成中段落库失败（不影响生成），appId: {}, 原因: {}", appId, e.toString());
         }
+    }
+
+    /**
+     * 追加展示分段：连续同类文本合并为一段，避免 SSE 每个 token 都生成一个块。
+     */
+    private void appendDisplayBlock(List<DisplayBlock> blocks, String type, String text) {
+        if (StrUtil.isEmpty(text)) {
+            return;
+        }
+        if (!blocks.isEmpty()) {
+            DisplayBlock last = blocks.get(blocks.size() - 1);
+            if (type.equals(last.type())) {
+                blocks.set(blocks.size() - 1, new DisplayBlock(type, last.text() + text));
+                return;
+            }
+        }
+        blocks.add(new DisplayBlock(type, text));
     }
 
     /**
@@ -216,6 +240,7 @@ public class JsonMessageStreamHandler {
                                     long appId, User loginUser,
                                     List<ChatHistoryOriginal> toolRecords,
                                     StringBuilder displayText, StringBuilder aiText,
+                                    List<DisplayBlock> displayBlocks,
                                     boolean interrupted, String failureReason,
                                     AtomicReference<Long> displayRowId) {
         try {
@@ -234,6 +259,7 @@ public class JsonMessageStreamHandler {
                 }
                 if (StrUtil.isNotBlank(displayContent)) {
                     displayContent = displayContent + marker;
+                    appendDisplayBlock(displayBlocks, ChatHistoryDisplayCodec.BLOCK_TYPE_CONTENT, marker);
                 }
             }
             // 工具调用信息入库
@@ -257,9 +283,11 @@ public class JsonMessageStreamHandler {
                 chatHistoryOriginalService.addOriginalChatMessage(appId, aiContent,
                         ChatHistoryMessageTypeEnum.AI.getValue(), loginUser.getId());
             }
-            // 展示用消息：如果生成过程中已经写过检查点，就更新同一行，避免重复
+            // 展示用消息：如果生成过程中已经写过检查点，就更新同一行，避免重复。
+            // 有思考过程时编码成分段信封，否则仍写纯文本（兼容存量数据）
             if (StrUtil.isNotBlank(displayContent)) {
-                saveOrUpdateDisplay(chatHistoryService, appId, loginUser, displayContent, displayRowId);
+                String displayToSave = ChatHistoryDisplayCodec.encode(displayBlocks, displayContent);
+                saveOrUpdateDisplay(chatHistoryService, appId, loginUser, displayToSave, displayRowId);
             }
             if (failureReason != null) {
                 log.info("模型调用失败，已落库已生成内容，appId: {}, 长度: {}, 原因: {}",
@@ -284,7 +312,8 @@ public class JsonMessageStreamHandler {
                                           List<ChatHistoryOriginal> originalChatHistoryList,
                                           Set<String> seenToolNames,
                                           AtomicBoolean interrupted,
-                                          AtomicReference<String> errorReason) {
+                                          AtomicReference<String> errorReason,
+                                          List<DisplayBlock> displayBlocks) {
         // 解析 JSON
         StreamMessage streamMessage = JSONUtil.toBean(chunk, StreamMessage.class);
         StreamMessageTypeEnum typeEnum = StreamMessageTypeEnum.getEnumByValue(streamMessage.getType());
@@ -292,20 +321,19 @@ public class JsonMessageStreamHandler {
             case AI_RESPONSE -> {
                 AiResponseMessage aiMessage = JSONUtil.toBean(chunk, AiResponseMessage.class);
                 String data = aiMessage.getData();
-                // 直接拼接响应
+                // 直接拼接响应（展示正文 + 展示分段 + 记忆回放正文）
                 chatHistoryStringBuilder.append(data);
-                // 对于 AI 响应内容，与展示数据处理逻辑相同
+                appendDisplayBlock(displayBlocks, ChatHistoryDisplayCodec.BLOCK_TYPE_CONTENT, data);
                 aiResponseStringBuilder.append(data);
                 return data;
             }
             case TOOL_REQUEST -> {
                 ToolRequestMessage toolRequestMessage = JSONUtil.toBean(chunk, ToolRequestMessage.class);
                 String toolName = toolRequestMessage.getName();
-                // 同一工具多次调用只显示一次选择消息
+                // 同一工具多次调用只显示一次选择消息；与既有逻辑一致，
+                // 选择消息只实时推给前端，不写入展示正文与分段
                 if (toolName != null && !seenToolNames.contains(toolName)) {
-                    // 第一次遇到这个工具，记录并显示选择消息
                     seenToolNames.add(toolName);
-                    // 获取工具实例
                     BaseTool tool = toolManager.getTool(toolName);
                     if (tool != null) {
                         return tool.generateToolRequestResponse();
@@ -319,44 +347,35 @@ public class JsonMessageStreamHandler {
                         return String.format("\n\n⚠️[未知工具] %s\n\n", toolName);
                     }
                 } else {
-                    // 不是第一次调用这个工具，直接返回空
                     return "";
                 }
             }
             case TOOL_EXECUTED -> {
                 // 处理工具调用信息
                 processToolExecutionMessage(aiResponseStringBuilder, chunk, originalChatHistoryList);
-                // 格式化处理
                 ToolExecutedMessage toolExecutedMessage = JSONUtil.toBean(chunk, ToolExecutedMessage.class);
                 String toolName = toolExecutedMessage.getName();
                 JSONObject arguments = JSONUtil.parseObj(toolExecutedMessage.getArguments());
-                // 根据工具名称获取工具实例并生成格式化输出信息
                 BaseTool tool = toolManager.getTool(toolName);
+                String output;
                 if (tool != null){
                     String result = tool.generateToolExecutedResult(arguments);
-                    // 输出前端和要持久化的内容
-                    String output = String.format("\n\n%s\n\n", result);
-                    chatHistoryStringBuilder.append(output);
-                    return output;
+                    output = String.format("\n\n%s\n\n", result);
                 }else if("activate_skill".equals(toolName)){
-                    String output = String.format("\n\n\uD83D\uDCD6[工具调用] %s%s\n\n", "使用Skill：",arguments.get("skill_name"));
-                    chatHistoryStringBuilder.append(output);
-                    return output;
+                    output = String.format("\n\n\uD83D\uDCD6[工具调用] %s%s\n\n", "使用Skill：",arguments.get("skill_name"));
                 }else if("read_skill_resource".equals(toolName)){
                     if (StrUtil.isNotBlank(arguments.get("relative_path").toString())){
-                        String output = String.format("\n\n\uD83D\uDCBC[工具调用] %s%s/%s\n\n", "阅读Skill.md中：",arguments.get("skill_name"),arguments.get("relative_path"));
-                        chatHistoryStringBuilder.append(output);
-                        return output;
+                        output = String.format("\n\n\uD83D\uDCBC[工具调用] %s%s/%s\n\n", "阅读Skill.md中：",arguments.get("skill_name"),arguments.get("relative_path"));
+                    } else {
+                        output = String.format("\n\n\uD83D\uDCBC[工具调用] %s%s\n\n", "调用Skill：",arguments.get("skill_name"));
                     }
-                    String output = String.format("\n\n\uD83D\uDCBC[工具调用] %s%s\n\n", "调用Skill：",arguments.get("skill_name"));
-                    chatHistoryStringBuilder.append(output);
-                    return output;
                 }else {
                     log.warn("未找到对应的工具: {}, 使用默认格式化", toolName);
-                    String output = String.format("\n\n⚠️[工具执行结果] %s\n参数: %s\n", toolName, arguments);
-                    chatHistoryStringBuilder.append(output);
-                    return output;
+                    output = String.format("\n\n⚠️[工具执行结果] %s\n参数: %s\n", toolName, arguments);
                 }
+                chatHistoryStringBuilder.append(output);
+                appendDisplayBlock(displayBlocks, ChatHistoryDisplayCodec.BLOCK_TYPE_CONTENT, output);
+                return output;
             }
             case INTERRUPTED -> {
                 // 中断哨兵：只置位，不返回任何内容（filter 会丢掉空串，前端看不到这一帧）
@@ -371,7 +390,9 @@ public class JsonMessageStreamHandler {
                 return chunk;
             }
             case THINKING -> {
-                // 推理过程：直接透传原始 JSON，前端自行解析渲染
+                // 推理过程：记录到展示分段（不进记忆回放），并透传原始 JSON 供前端实时渲染
+                String thinkingText = JSONUtil.parseObj(chunk).getStr("data");
+                appendDisplayBlock(displayBlocks, ChatHistoryDisplayCodec.BLOCK_TYPE_THINKING, thinkingText);
                 return chunk;
             }
             default -> {

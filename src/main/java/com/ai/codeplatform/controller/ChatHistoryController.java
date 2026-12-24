@@ -10,8 +10,10 @@ import com.ai.codeplatform.model.dto.chathistory.ChatHistoryQueryRequest;
 import com.ai.codeplatform.model.entity.App;
 import com.ai.codeplatform.model.entity.AppAttachment;
 import com.ai.codeplatform.model.entity.User;
+import com.ai.codeplatform.model.enums.ChatHistoryMessageTypeEnum;
 import com.ai.codeplatform.model.vo.AttachmentDetailVO;
 import com.ai.codeplatform.model.vo.ChatHistoryVO;
+import com.ai.codeplatform.utils.ChatHistoryDisplayCodec;
 import com.ai.codeplatform.service.AppAttachmentService;
 import com.ai.codeplatform.service.AppService;
 import com.ai.codeplatform.service.UserService;
@@ -136,6 +138,14 @@ public class ChatHistoryController {
         // 查询数据
         QueryWrapper queryWrapper = chatHistoryService.getQueryWrapper(chatHistoryQueryRequest);
         Page<ChatHistory> result = chatHistoryService.page(Page.of(pageNum, pageSize), queryWrapper);
+        // 管理员列表直接展示 message：把 AI 行的分段信封还原成纯正文，避免露出内部编码
+        if (result.getRecords() != null) {
+            for (ChatHistory history : result.getRecords()) {
+                if (ChatHistoryMessageTypeEnum.AI.getValue().equals(history.getMessageType())) {
+                    history.setMessage(ChatHistoryDisplayCodec.decode(history.getMessage()).text());
+                }
+            }
+        }
         return ResultUtils.success(result);
     }
 

@@ -14,7 +14,9 @@ import com.ai.codeplatform.model.entity.AppAttachment;
 import com.ai.codeplatform.model.entity.User;
 import com.ai.codeplatform.model.enums.ChatHistoryMessageTypeEnum;
 import com.ai.codeplatform.model.vo.AttachmentVO;
+import com.ai.codeplatform.model.vo.ChatHistoryBlockVO;
 import com.ai.codeplatform.model.vo.ChatHistoryVO;
+import com.ai.codeplatform.utils.ChatHistoryDisplayCodec;
 import com.ai.codeplatform.service.AppAttachmentService;
 import com.ai.codeplatform.service.AppService;
 import com.mybatisflex.core.paginate.Page;
@@ -137,8 +139,9 @@ public class ChatHistoryServiceImpl extends ServiceImpl<ChatHistoryMapper, ChatH
         if (StrUtil.isNotBlank(sortField)) {
             queryWrapper.orderBy(sortField, "ascend".equals(sortOrder));
         } else {
-            // 默认按创建时间降序排列
-            queryWrapper.orderBy("createTime", false);
+            // 默认按创建时间降序；createTime 是秒级 datetime，批量插入可能并列，
+            // 补雪花 id 作第二排序键保证顺序稳定（否则同一秒内的 user/ai 行可能取错）
+            queryWrapper.orderBy("createTime", false).orderBy("id", false);
         }
         return queryWrapper;
     }
@@ -243,8 +246,15 @@ public class ChatHistoryServiceImpl extends ServiceImpl<ChatHistoryMapper, ChatH
                 }
                 vo.setAttachments(attachmentVOs);
             } else {
-                // AI 回复就是纯文本，原样返回
-                vo.setText(history.getMessage());
+                // AI 回复：新格式是带前缀的分段信封，解出纯展示正文与有序 blocks；
+                // 旧数据或没有思考过程的回复仍是纯文本，blocks 保持 null
+                ChatHistoryDisplayCodec.Decoded decoded = ChatHistoryDisplayCodec.decode(history.getMessage());
+                vo.setText(decoded.text());
+                if (decoded.blocks() != null) {
+                    vo.setBlocks(decoded.blocks().stream()
+                            .map(block -> new ChatHistoryBlockVO(block.type(), block.text()))
+                            .toList());
+                }
                 vo.setAttachments(List.of());
             }
             voList.add(vo);
