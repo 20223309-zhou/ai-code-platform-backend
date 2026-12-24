@@ -95,16 +95,49 @@ public class CosManager {
      * @return 是否删除成功
      */
     public boolean deleteObjectByUrl(String url) {
-        String host = cosClientConfig.getHost();
-        if (StrUtil.isBlank(url) || StrUtil.isBlank(host) || !url.startsWith(host)) {
-            log.warn("跳过非本站 COS 地址的删除: {}", url);
-            return false;
-        }
-        String key = url.substring(host.length());
+        String key = toObjectKey(url);
         if (StrUtil.isBlank(key)) {
             return false;
         }
         return deleteObject(key);
+    }
+
+    /**
+     * URL → COS 对象键。
+     *
+     * 上传时 key 是 {@code "chat_photo/1/x.png"}（无前导斜杠），而访问 URL 是
+     * {@code host + "/" + key}，直接用 {@code url.substring(host.length())} 会得到
+     * 带前导斜杠的 "/chat_photo/1/x.png" —— 与真实对象键不是同一个，删除会静默失败。
+     * 这里统一去掉前导斜杠。
+     *
+     * @return 对象键；非本站 COS 地址返回 null
+     */
+    private String toObjectKey(String url) {
+        String host = cosClientConfig.getHost();
+        if (StrUtil.isBlank(url) || StrUtil.isBlank(host) || !url.startsWith(host)) {
+            log.warn("跳过非本站 COS 地址: {}", url);
+            return null;
+        }
+        return StrUtil.removePrefix(url.substring(host.length()), "/");
+    }
+
+    /**
+     * 校验 URL 是否为本应用 COS 下指定前缀的对象。
+     *
+     * 用于「复用方案阶段上传的图片」这类由客户端回传 URL 的场景：必须确认该 URL 确实
+     * 落在本站 COS 且属于该前缀（例如 {@code plan_photo/{userId}/}），否则用户可以传入
+     * 任意外链（SSRF 风险）或他人图片路径。
+     *
+     * @param url       待校验的 URL
+     * @param keyPrefix 期望的对象键前缀（不含 host 与前导斜杠，例如 {@code "plan_photo/123/"}）
+     * @return 合法返回 true
+     */
+    public boolean isUrlUnderPrefix(String url, String keyPrefix) {
+        if (StrUtil.isBlank(keyPrefix)) {
+            return false;
+        }
+        String key = toObjectKey(url);
+        return key != null && key.startsWith(StrUtil.removePrefix(keyPrefix, "/"));
     }
 
     /**

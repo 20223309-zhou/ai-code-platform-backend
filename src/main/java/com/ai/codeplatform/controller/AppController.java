@@ -21,13 +21,19 @@ import com.ai.codeplatform.manager.CosManager;
 import com.ai.codeplatform.model.dto.app.*;
 import com.ai.codeplatform.model.entity.User;
 import com.ai.codeplatform.model.enums.ModelEnum;
+import com.ai.codeplatform.model.vo.AppPlanResultVO;
 import com.ai.codeplatform.model.vo.AppVO;
+import com.ai.codeplatform.model.vo.PlanImageVO;
 import com.ai.codeplatform.rag.RagSwitchHolder;
 import com.ai.codeplatform.ratelimiter.annotation.RateLimit;
 import com.ai.codeplatform.ratelimiter.enums.RateLimitType;
 import com.ai.codeplatform.service.*;
+import com.ai.codeplatform.utils.TextAttachmentUtils;
 import com.mybatisflex.core.paginate.Page;
 import com.mybatisflex.core.query.QueryWrapper;
+import dev.langchain4j.data.message.Content;
+import dev.langchain4j.data.message.ImageContent;
+import dev.langchain4j.data.message.TextContent;
 import jakarta.annotation.Resource;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -45,6 +51,7 @@ import reactor.core.publisher.Mono;
 import java.io.File;
 import java.io.IOException;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -65,6 +72,8 @@ public class AppController {
     /** 换方案时最多带几个"已看过"的方案标题给模型，太多会挤占 prompt 且容易让它混乱 */
     private static final int MAX_EXCLUDE_TITLES = 8;
 
+    /** 方案阶段拼接「参考文档」的最大字符数：方案只需知道产品/模块轮廓，全文会撑爆上下文 */
+    private static final int MAX_PLAN_DOC_CHARS = 6000;
     /**
      * 整句只有寒暄或乱敲，没有任何页面需求。
      * 只在整个输入完全匹配时生效，「你好，帮我做个官网」这类带需求的表述仍然走模型。
@@ -166,27 +175,50 @@ public class AppController {
      */
     @AuthCheck(mustRole = UserConstant.DEFAULT_ROLE)
     @RateLimit(limitType = RateLimitType.USER, rate = 20, rateInterval = 60, message = "方案生成过于频繁，请稍后再试")
-    @PostMapping("/chat/plan")
-    public BaseResponse<PlanListResult> generateAppPlan(@RequestBody AppPlanRequest appPlanRequest) {
-        if (appPlanRequest == null || StrUtil.isBlank(appPlanRequest.getInitPrompt())) {
+    @PostMapping(value = "/chat/plan", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    public BaseResponse<AppPlanResultVO> generateAppPlan(@RequestParam String initPrompt,
+                                                         @RequestParam(required = false) List<String> excludeTitles,
+                                                         @RequestPart(value = "files", required = false) MultipartFile[] files,
+                                                         HttpServletRequest request) {
+        if (StrUtil.isBlank(initPrompt)) {
             throw new BusinessException(ErrorCode.PARAMS_ERROR, "应用描述不能为空");
         }
         // 纯问候/测试输入不必打扰模型：直接按「与页面无关」返回，前端会弹确认而不是方案选择
-        PlanListResult smallTalk = buildSmallTalkResult(appPlanRequest.getInitPrompt());
-        if (smallTalk != null) {
-            return ResultUtils.success(smallTalk);
+        // 注意：带附件时不再短路（用户可能上传了参考图/文档），交给模型看图后再判断
+        boolean hasFiles = files != null && files.length > 0;
+        if (!hasFiles) {
+            AppPlanResultVO smallTalk = buildSmallTalkResult(initPrompt);
+            if (smallTalk != null) {
+                return ResultUtils.success(smallTalk);
+            }
         }
+        User loginUser = userService.getLoginUser(request);
         PlanListResult result;
+        List<PlanImageVO> planImages;
         try {
-            result = appPlanService.generatePlans(buildPlanPrompt(appPlanRequest));
+            // 附件处理：图片先落 COS 拿 URL（供多模态 + 生成阶段复用），文本解码后截断进提示词
+            List<Content> contents = new ArrayList<>();
+            contents.add(new TextContent(buildPlanPrompt(initPrompt, excludeTitles, files)));
+            planImages = new ArrayList<>();
+            if (hasFiles) {
+                for (MultipartFile file : files) {
+                    if (isPlanImage(file)) {
+                        // 图片 → 上传 COS，得到 URL，放进多模态消息给模型看
+                        String url = cosManager.putUserImage(loginUser.getId(), file, "plan_photo/" + loginUser.getId());
+                        contents.add(new ImageContent(url));
+                        planImages.add(new PlanImageVO(url, file.getOriginalFilename()));
+                    }
+                }
+            }
+            result = appPlanService.generatePlans(contents);
         } catch (Exception e) {
             // 方案预选是增强能力，失败不能让用户卡住：返回空方案，前端会直接进入生成流程
             log.warn("方案生成失败，降级为直接生成。prompt: {}, 原因: {}",
-                    StrUtil.maxLength(appPlanRequest.getInitPrompt(), 100), e.toString());
-            return ResultUtils.success(new PlanListResult());
+                    StrUtil.maxLength(initPrompt, 100), e.toString());
+            return ResultUtils.success(new AppPlanResultVO());
         }
         if (result == null || result.getPlans() == null || result.getPlans().isEmpty()) {
-            return ResultUtils.success(new PlanListResult());
+            return ResultUtils.success(new AppPlanResultVO());
         }
         // 需求已明确、或压根不是前端需求时，只保留一个方案，避免出现"伪选择"
         boolean skipChoice = Boolean.TRUE.equals(result.getRecommendSkip())
@@ -194,32 +226,76 @@ public class AppController {
         if (skipChoice && result.getPlans().size() > 1) {
             result.setPlans(result.getPlans().subList(0, 1));
         }
-        return ResultUtils.success(result);
+        // 组装响应：方案 + 方案阶段已上传的参考图（供生成阶段复用 URL）
+        AppPlanResultVO vo = new AppPlanResultVO();
+        vo.setPlans(result.getPlans());
+        vo.setRecommendSkip(result.getRecommendSkip());
+        vo.setIrrelevant(result.getIrrelevant());
+        vo.setHint(result.getHint());
+        vo.setImages(planImages.isEmpty() ? null : planImages);
+        return ResultUtils.success(vo);
+    }
+
+    /** 方案阶段的图片判定：contentType 为 image 即视为图片 */
+    private boolean isPlanImage(MultipartFile file) {
+        String ct = file.getContentType();
+        return ct != null && ct.startsWith("image/");
     }
 
     /**
-     * 把「已看过的方案」拼进给模型的用户消息。
-     * 不做成 {@code AppPlanService} 的第二个参数，是因为 langchain4j 对参数 ≥ 2 的方法
-     * 要求每个参数都带 {@code @UserMessage/@V/@MemoryId} 之类注解，为一个纯文本约束
-     * 去改接口签名并不划算。
+     * 构建方案阶段的用户提示词。
+     *
+     * 把「已看过的方案」和「上传的参考文档（截断）」拼进提示词。
+     * 文档要截断：方案阶段只需要知道大致是什么产品、有哪些模块，不需要全文保真，
+     * 全量拼入会把上下文撑爆（见 MAX_PLAN_DOC_CHARS）。
+     *
+     * @param initPrompt    用户原始描述
+     * @param excludeTitles 已看过的方案标题（换方案时传）
+     * @param files         上传的附件（只取文本附件，图片另走多模态）
      */
-    private String buildPlanPrompt(AppPlanRequest appPlanRequest) {
-        String prompt = appPlanRequest.getInitPrompt().trim();
-        List<String> excludeTitles = appPlanRequest.getExcludeTitles();
-        if (excludeTitles == null || excludeTitles.isEmpty()) {
-            return prompt;
+    private String buildPlanPrompt(String initPrompt, List<String> excludeTitles, MultipartFile[] files) {
+        String prompt = initPrompt.trim();
+        if (excludeTitles != null && !excludeTitles.isEmpty()) {
+            String joined = excludeTitles.stream()
+                    .filter(StrUtil::isNotBlank)
+                    .map(String::trim)
+                    .distinct()
+                    .limit(MAX_EXCLUDE_TITLES)
+                    .collect(Collectors.joining("、"));
+            if (StrUtil.isNotBlank(joined)) {
+                prompt = prompt + "\n\n【本次需避开的方向】\n" + joined
+                        + "\n以上方向用户已经看过或已经采用过，请给出布局结构与交互模式明显不同的新方案。";
+            }
         }
-        String joined = excludeTitles.stream()
-                .filter(StrUtil::isNotBlank)
-                .map(String::trim)
-                .distinct()
-                .limit(MAX_EXCLUDE_TITLES)
-                .collect(Collectors.joining("、"));
-        if (StrUtil.isBlank(joined)) {
-            return prompt;
+        // 拼接上传的参考文档（纯文本附件），按字符数截断
+        if (files != null && files.length > 0) {
+            StringBuilder docSection = new StringBuilder();
+            int remaining = MAX_PLAN_DOC_CHARS;
+            for (MultipartFile file : files) {
+                if (remaining <= 0) {
+                    break;
+                }
+                if (!TextAttachmentUtils.isTextFile(file)) {
+                    continue;
+                }
+                String text = TextAttachmentUtils.readText(file);
+                if (StrUtil.isBlank(text)) {
+                    continue;
+                }
+                String name = file.getOriginalFilename() != null ? file.getOriginalFilename() : "参考文档";
+                if (text.length() > remaining) {
+                    text = text.substring(0, remaining) + "\n...(文档过长，已截断)";
+                    remaining = 0;
+                } else {
+                    remaining -= text.length();
+                }
+                docSection.append("\n\n【用户上传的参考文档：").append(name).append("】\n").append(text);
+            }
+            if (docSection.length() > 0) {
+                prompt = prompt + docSection;
+            }
         }
-        return prompt + "\n\n【本次需避开的方向】\n" + joined
-                + "\n以上方向用户已经看过或已经采用过，请给出布局结构与交互模式明显不同的新方案。";
+        return prompt;
     }
 
     /**
@@ -228,7 +304,7 @@ public class AppController {
      * @param initPrompt 用户原始描述
      * @return 直接可返回的「与页面无关」结果，或 null
      */
-    private PlanListResult buildSmallTalkResult(String initPrompt) {
+    private AppPlanResultVO buildSmallTalkResult(String initPrompt) {
         String text = StrUtil.trim(initPrompt);
         if (StrUtil.isBlank(text) || !SMALL_TALK_PATTERN.matcher(text).matches()) {
             return null;
@@ -242,7 +318,7 @@ public class AppController {
         plan.setTags(List.of("非页面需求"));
         plan.setRecommended(true);
 
-        PlanListResult result = new PlanListResult();
+        AppPlanResultVO result = new AppPlanResultVO();
         result.setPlans(List.of(plan));
         // 两个标记都给上：前端据此弹「不是网页需求」的确认框，而不是方案选择框
         result.setRecommendSkip(true);
@@ -347,6 +423,7 @@ public class AppController {
                                                        @RequestParam String message,
                                                        @RequestParam(required = false) String modelName,
                                                        @RequestParam(required = false) Boolean useRag,
+                                                       @RequestParam(required = false) List<String> imageUrls,
                                                        @RequestPart(value = "files",required = false)
                                                        MultipartFile[] files,
                                                        HttpServletRequest request) {
@@ -367,8 +444,8 @@ public class AppController {
         }
         // 获取当前登录用户
         User loginUser = userService.getLoginUser(request);
-        // 调用服务生成代码（流式）
-        Flux<String> contentFlux = appService.chatToGenCode(appId, message,modelName ,loginUser,files);
+        // 调用服务生成代码（流式）；imageUrls 为方案阶段已上传、需复用的图片
+        Flux<String> contentFlux = appService.chatToGenCode(appId, message, modelName, loginUser, files, imageUrls);
         // 转换为 ServerSentEvent 格式
         return contentFlux
                 .map(chunk -> {

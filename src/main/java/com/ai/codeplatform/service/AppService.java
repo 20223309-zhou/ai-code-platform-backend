@@ -60,6 +60,23 @@ public interface AppService extends IService<App> {
     Flux<String> chatToGenCode(Long appId, String message, String modelName,User loginUser, MultipartFile[]  files);
 
     /**
+     * 聊天生成代码（支持复用方案阶段已上传的图片 URL）。
+     *
+     * 「只传一次」：方案阶段的图片已经上传过 COS，走 {@link #chatToGenCode(Long, String, String, User, MultipartFile[])}
+     * 时前端无需重传文件，只需把方案阶段返回的图片 URL 传进来，后端直接复用、不重复上传。
+     *
+     * @param appId       应用id
+     * @param message     消息
+     * @param modelName   模型名
+     * @param loginUser   登录用户
+     * @param files       本阶段新上传的文件（可为空）
+     * @param imageUrls   方案阶段已上传、需复用的图片 URL（可为空）
+     * @return 代码流
+     */
+    Flux<String> chatToGenCode(Long appId, String message, String modelName, User loginUser,
+                               MultipartFile[] files, List<String> imageUrls);
+
+    /**
      * 部署应用
      * @param appId 应用id
      * @param loginUser 登录用户

@@ -292,6 +292,8 @@ public class AiCodeGeneratorServiceFactory {
     public AppPlanService appPlanService(@Qualifier("planChatModelPrototype") ChatModel planChatModel) {
         return AiServices.builder(AppPlanService.class)
                 .chatModel(planChatModel)
+                // 方案阶段现在会接收用户上传的附件（文本/图片），同样要做输入安全校验（防注入）
+                .inputGuardrails(new PromptSafetyInputGuardrail())
                 .build();
     }
 

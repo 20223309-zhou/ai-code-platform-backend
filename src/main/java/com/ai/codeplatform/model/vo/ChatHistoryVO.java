@@ -9,13 +9,13 @@ import java.util.List;
 
 /**
  * 用户端可见的对话历史。
- * <p>
+ *
  * 相比直接返回 {@code ChatHistory} 实体，这里做了两件事：
- * <ul>
- *   <li>把 user 消息里的<b>附件全文</b>剥出来，只保留用户原话 {@link #text}，
- *       避免前端把整段附件正文渲染成一屏乱码；附件以 {@link #attachments} 单独列出</li>
- *   <li>AI 消息原样放在 {@link #text}</li>
- * </ul>
+ *
+ * - 把 user 消息里的附件全文剥出来，只保留用户原话 {@link #text}，
+ *   避免前端把整段附件正文渲染成一屏乱码；附件以 {@link #attachments} 单独列出
+ * - AI 消息原样放在 {@link #text}
+ *
  * 附件正文仍在库、在记忆里，只是不通过列表接口一次性吐给前端。
  */
 @Data

@@ -70,11 +70,11 @@ public class ChatHistoryController {
 
     /**
      * 查询单个附件的详情（含文本全文）。
-     * <p>
+     *
      * 列表接口（{@link #listAppChatHistory}）刻意不吐附件正文，避免一次拉历史就把所有附件全文
      * 带出来；用户点开某个附件时才走这里取这一条。图片不返回 content（走 {@code url} 加载），
      * 文本附件返回 {@code content}。
-     * <p>
+     *
      * 鉴权与列表一致：应用创建者或管理员可看。
      *
      * @param id      附件 id

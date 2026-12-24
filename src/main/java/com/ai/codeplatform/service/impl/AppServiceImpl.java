@@ -33,6 +33,7 @@ import com.ai.codeplatform.model.vo.UserVO;
 import com.ai.codeplatform.rag.QdrantDocumentLoader;
 import com.ai.codeplatform.service.*;
 import com.ai.codeplatform.utils.SpringContextUtil;
+import com.ai.codeplatform.utils.TextAttachmentUtils;
 import com.mybatisflex.core.query.QueryWrapper;
 import com.mybatisflex.spring.service.impl.ServiceImpl;
 import com.ai.codeplatform.model.entity.App;
@@ -52,12 +53,6 @@ import reactor.core.publisher.Flux;
 import java.io.File;
 import java.io.IOException;
 import java.io.Serializable;
-import java.nio.ByteBuffer;
-import java.nio.charset.CharacterCodingException;
-import java.nio.charset.Charset;
-import java.nio.charset.CharsetDecoder;
-import java.nio.charset.CodingErrorAction;
-import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.util.*;
 import java.util.stream.Collectors;
@@ -304,6 +299,13 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
      */
     @Override
     public Flux<String> chatToGenCode(Long appId, String message, String modelName,User loginUser, MultipartFile[] files) {
+        // 无复用图片的旧入口：直接委托给新方法
+        return chatToGenCode(appId, message, modelName, loginUser, files, null);
+    }
+
+    @Override
+    public Flux<String> chatToGenCode(Long appId, String message, String modelName, User loginUser,
+                                      MultipartFile[] files, List<String> imageUrls) {
         // 1. 参数校验
         if (appId == null || appId <= 0) {
             throw new BusinessException(ErrorCode.PARAMS_ERROR, "应用 ID 不能为空");
@@ -361,6 +363,42 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
         serializableContents.add(textMap);
         // 附件留痕用的待写入记录，等第 10 步拿到用户消息行 id 后再回填关联并落库
         List<AppAttachment> pendingAttachments = new ArrayList<>();
+        // 7.1 方案阶段已上传、需复用的图片：不再上传 COS，直接复用 URL（「只传一次」）
+        //     注意：为方案阶段先落 COS 的图片可能因为用户放弃创建而残留（plan_photo/ 前缀），
+        //     建议对 COS 上 plan_photo/ 配置生命周期规则定期清理，而不是在这里写异步删除。
+        if (imageUrls != null) {
+            // 复用 URL 来自客户端，必须校验：只接受本站 COS 且落在该用户自己的 plan_photo 目录下，
+            // 否则可被用来注入任意外链（SSRF）或引用他人图片。
+            // key 形如 "/plan_photo/{userId}/{file}"（host 不带宽尾斜杠，故前缀需带前导 /）。
+            String allowedPrefix = "/plan_photo/" + loginUser.getId() + "/";
+            for (String imageUrl : imageUrls) {
+                if (StrUtil.isBlank(imageUrl)) {
+                    continue;
+                }
+                if (!cosManager.isUrlUnderPrefix(imageUrl, allowedPrefix)) {
+                    log.warn("忽略不合法的复用图片 URL，appId: {}, url: {}", appId, imageUrl);
+                    continue;
+                }
+                contents.add(new ImageContent(imageUrl));
+                String imageSuffix = imageUrl.substring(imageUrl.lastIndexOf(".") + 1);
+                Map<String, Object> contentMap = new HashMap<>();
+                contentMap.put("type", "image");
+                contentMap.put("mimeType", "image/" + imageSuffix);
+                contentMap.put("url", imageUrl);
+                serializableContents.add(contentMap);
+
+                pendingAttachments.add(AppAttachment.builder()
+                        .appId(appId)
+                        .userId(loginUser.getId())
+                        .fileName(extractFileNameFromUrl(imageUrl))
+                        .fileType("image")
+                        .mimeType("image/" + imageSuffix)
+                        .url(imageUrl)
+                        .fileSize(0L)
+                        .status("used")
+                        .build());
+            }
+        }
         if (files != null) {
             for (MultipartFile file : files) {
                 String contentType = file.getContentType();
@@ -404,7 +442,7 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
                     } else {
                         fileType = "text";
                     }
-                    // 注意：消息 JSON 里<b>不再写附件全文</b>，只留引用（文件名 + 类型）。
+                    // 注意：消息 JSON 里不再写附件全文，只留引用（文件名 + 类型）。
                     // 全文只存在 app_attachment.content —— 否则 chat_history 行会被撑大，
                     // 且回放时同一份内容会被重复计入 token 预算。回放按 chatHistoryOriginalId
                     // 从附件表取全文还原（见 ChatHistoryOriginalServiceImpl#deserializeUserMessage）。
@@ -442,6 +480,17 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
         return streamHandlerExecutor
                 .doExecute(codeStream, chatHistoryService, chatHistoryOriginalService, appId, loginUser, codeGenTypeEnum)
                 .doFinally(signalType -> cancelGenerationManager.remove(appId));
+    }
+
+    /**
+     * 从图片 URL 中取出文件名（用于附件留痕展示；取不到时返回 null）。
+     */
+    private String extractFileNameFromUrl(String url) {
+        if (StrUtil.isBlank(url)) {
+            return null;
+        }
+        int slash = url.lastIndexOf('/');
+        return slash >= 0 && slash < url.length() - 1 ? url.substring(slash + 1) : null;
     }
 
     /**
@@ -493,56 +542,26 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
     }
 
     /**
-     * 解码文本附件字节内容。
-     * 优先严格按 UTF-8 解码；一旦遇到非法/截断字节（如 GBK 编码的中文 txt），
-     * 回退用 GBK 解码。
-     * 注意：不能用 {@code new String(bytes, UTF_8)} 后捕获异常做兜底 —— 该构造器对非法字节
-     * 只会替换成 {@code �} 而<b>不会</b>抛异常，导致 GBK 文件被解成满屏乱码且永不回退。
-     * 这里改用 {@link CharsetDecoder} 并设置 {@code REPORT} 错误动作，才能感知解码失败。
+     * 解码文本附件字节内容（严格 UTF-8，失败回退 GBK）。
+     *
+     * 实现集中在 {@link TextAttachmentUtils}：方案阶段与生成阶段共用同一套解码逻辑，
+     * 不能各写一份，否则一处修了另一处还是旧 bug
+     * （旧实现用 new String(bytes, UTF_8) 兜底，对非法字节只替换不抛异常，永不回退 GBK）。
      *
      * @param bytes 文件字节
      * @return 解码后的文本；UTF-8 和 GBK 都无法解码时抛 {@link BusinessException}
      */
     private String decodeText(byte[] bytes) {
-        try {
-            return strictDecode(bytes, StandardCharsets.UTF_8);
-        } catch (CharacterCodingException utf8Error) {
-            try {
-                return strictDecode(bytes, Charset.forName("GBK"));
-            } catch (CharacterCodingException gbkError) {
-                throw new BusinessException(ErrorCode.OPERATION_ERROR, "无法识别的文本文件编码，请使用 UTF-8 或 GBK 编码");
-            }
-        }
+        return TextAttachmentUtils.decodeText(bytes);
     }
 
     /**
-     * 按指定字符集严格解码，遇非法字节抛 {@link CharacterCodingException}。
-     */
-    private String strictDecode(byte[] bytes, Charset charset) throws CharacterCodingException {
-        CharsetDecoder decoder = charset.newDecoder()
-                .onMalformedInput(CodingErrorAction.REPORT)
-                .onUnmappableCharacter(CodingErrorAction.REPORT);
-        // ByteBuffer 包装不复制底层数组，避免大文件重复拷贝
-        return decoder.decode(ByteBuffer.wrap(bytes)).toString();
-    }
-
-    /**
-     * 判断文件是否为文本类型文件
+     * 判断文件是否为文本类型文件。
+     *
+     * 判定规则见 {@link TextAttachmentUtils#isTextFile(MultipartFile)}，此处委托以避免两份规则漂移。
      */
     private boolean isTextFile(MultipartFile file) {
-        String contentType = file.getContentType();
-        if (contentType == null) {
-            return false;
-        }
-        // 通过文件扩展名判断
-        String originalFilename = file.getOriginalFilename();
-        if (originalFilename != null) {
-            String lowerName = originalFilename.toLowerCase();
-            return lowerName.endsWith(".md") ||
-                    lowerName.endsWith(".markdown") ||
-                    lowerName.endsWith(".txt");
-        }
-        return false;
+        return TextAttachmentUtils.isTextFile(file);
     }
 
     /**
