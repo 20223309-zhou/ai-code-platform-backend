@@ -50,6 +50,14 @@ public class JsonMessageStreamHandler {
 
     private static final String INTERRUPT_MARKER = "\n\n> ⏹ 本次生成已中断。";
 
+    /**
+     * 模型侧失败时追加在已生成内容末尾的标记。
+     *
+     * 与 INTERRUPT_MARKER 区分开：中断是用户主动停止，失败是模型不可用，
+     * 两者落库文案相同会让用户误以为是自己点了停止。
+     */
+    private static final String ERROR_MARKER = "\n\n> ⚠ 本次生成失败：";
+
     @Resource
     private ToolManager toolManager;
 
@@ -80,6 +88,9 @@ public class JsonMessageStreamHandler {
         Set<String> seenToolNames = new HashSet<>();
         // 服务端主动取消时 Facade 会先发一个中断哨兵，这里置位后按「中断」落库
         AtomicBoolean interrupted = new AtomicBoolean(false);
+        // 模型侧失败时 Facade 会发一个错误帧（随后正常 complete），这里记下原因按「失败」落库。
+        // 用 AtomicReference 是因为错误帧和后续的 doOnComplete 不在同一个 lambda 里。
+        AtomicReference<String> errorReason = new AtomicReference<>();
         // 检查点写入的那一行 chat_history 的 id：有它之后所有写入都走 update，保证一轮生成只有一条 AI 消息
         AtomicReference<Long> displayRowId = new AtomicReference<>();
         AtomicLong lastCheckpointAt = new AtomicLong(0);
@@ -87,7 +98,7 @@ public class JsonMessageStreamHandler {
                 .map(chunk -> {
                     // 解析每个 JSON 消息块
                     return handleJsonMessageChunk(chunk, chatHistoryStringBuilder, aiResponseStringBuilder,
-                            originalChatHistoryList, seenToolNames, interrupted);
+                            originalChatHistoryList, seenToolNames, interrupted, errorReason);
                 })
                 .filter(StrUtil::isNotEmpty) // 过滤空字串
                 // 生成中按间隔把已生成文本落库，中断/刷新后能立刻看到断点内容
@@ -96,9 +107,12 @@ public class JsonMessageStreamHandler {
                 .doOnComplete(() -> {
                     // 正常写完是 false；服务端主动取消（收到过哨兵）走这里时是 true
                     boolean wasInterrupted = interrupted.get();
+                    String failureReason = errorReason.get();
+                    // 模型失败时按「失败」落库：内容保留、末尾追加失败原因，不能当成正常写完
                     String partial = persistCollected(chatHistoryService, chatHistoryOriginalService,
                             appId, loginUser, originalChatHistoryList,
-                            chatHistoryStringBuilder, aiResponseStringBuilder, wasInterrupted, displayRowId);
+                            chatHistoryStringBuilder, aiResponseStringBuilder,
+                            wasInterrupted, failureReason, displayRowId);
                     if (wasInterrupted) {
                         aiCodeGeneratorServiceFactory.appendAssistantTextToMemory(appId, partial);
                     }
@@ -108,13 +122,16 @@ public class JsonMessageStreamHandler {
                     // 不在这里落库，已经生成的内容会随请求一起丢掉：重新进入会话只剩一条用户消息。
                     String partial = persistCollected(chatHistoryService, chatHistoryOriginalService,
                             appId, loginUser, originalChatHistoryList,
-                            chatHistoryStringBuilder, aiResponseStringBuilder, true, displayRowId);
+                            chatHistoryStringBuilder, aiResponseStringBuilder,
+                            true, null, displayRowId);
                     // langchain4j 只在响应完整结束时才把 AiMessage 写进 ChatMemory，
                     // 取消时补一条，否则同一会话里继续对话模型会完全不知道自己写到哪
                     aiCodeGeneratorServiceFactory.appendAssistantTextToMemory(appId, partial);
                 })
                 .doOnError(error -> {
-                    // 如果AI回复失败，也要记录错误消息
+                    // 兜底路径：走到这里说明连接是真的异常了（不是模型侧失败，
+                    // 模型失败已由 ERROR 帧 + doOnComplete 处理）。此时流已终止，
+                    // 只能就地落库，尽量保住已生成内容。
                     String errorMessage = "AI回复失败: " + error.getMessage();
                     try {
                         // 已经写过检查点就更新那一行，避免同一轮生成留下两条 AI 消息
@@ -180,35 +197,43 @@ public class JsonMessageStreamHandler {
     }
 
     /**
-     * 把流过程中收集到的内容落库。正常结束与中断共用同一套逻辑，只是中断时多一个标记。
+     * 把流过程中收集到的内容落库。正常结束、中断、失败共用同一套逻辑，
+     * 区别只在末尾追加哪个标记。
      *
      * @param chatHistoryService         面向用户的会话历史
      * @param chatHistoryOriginalService 用于回放记忆的原始历史
-     * @param appId        应用 ID
-     * @param loginUser    登录用户
-     * @param toolRecords  已发生的工具调用记录
-     * @param displayText  给前端展示的完整文本
-     * @param aiText       用于回放记忆的 AI 正文
-     * @param interrupted  是否为中断场景
-     * @return 实际写入的 AI 文本（中断时含标记）；没有任何内容时返回 null
+     * @param appId          应用 ID
+     * @param loginUser      登录用户
+     * @param toolRecords    已发生的工具调用记录
+     * @param displayText    给前端展示的完整文本
+     * @param aiText         用于回放记忆的 AI 正文
+     * @param interrupted    是否用户中断
+     * @param failureReason  模型侧失败原因；非 null 表示本次生成失败
+     * @return 实际写入的 AI 文本（含标记）；没有任何内容时返回 null
      */
     private String persistCollected(ChatHistoryService chatHistoryService,
                                     ChatHistoryOriginalService chatHistoryOriginalService,
                                     long appId, User loginUser,
                                     List<ChatHistoryOriginal> toolRecords,
                                     StringBuilder displayText, StringBuilder aiText,
-                                    boolean interrupted, AtomicReference<Long> displayRowId) {
+                                    boolean interrupted, String failureReason,
+                                    AtomicReference<Long> displayRowId) {
         try {
             String aiContent = aiText.toString();
             String displayContent = displayText.toString();
-            if (interrupted) {
+            // 失败优先于中断：两者同时出现时（失败后用户又点停止）以失败为准，
+            // 否则用户会看到「本次生成已中断」，误以为是自己的操作导致内容不全
+            String marker = failureReason != null
+                    ? ERROR_MARKER + failureReason
+                    : (interrupted ? INTERRUPT_MARKER : "");
+            if (!marker.isEmpty()) {
                 // 只在各自确实有内容时加标记：模型还在调工具、一个字都没产出时，
                 // 不该凭空造出一条只含标记的空回复
                 if (StrUtil.isNotBlank(aiContent)) {
-                    aiContent = aiContent + INTERRUPT_MARKER;
+                    aiContent = aiContent + marker;
                 }
                 if (StrUtil.isNotBlank(displayContent)) {
-                    displayContent = displayContent + INTERRUPT_MARKER;
+                    displayContent = displayContent + marker;
                 }
             }
             // 工具调用信息入库
@@ -219,6 +244,14 @@ public class JsonMessageStreamHandler {
                 });
                 chatHistoryOriginalService.addOriginalChatMessageBatch(toolRecords);
             }
+            // 模型在首包就失败时一个字都没产出，此时至少要落一条失败记录，
+            // 否则用户刷新页面后这一轮完全消失，无法判断"点了发送但没反应"
+            if (failureReason != null && StrUtil.isBlank(aiContent)) {
+                aiContent = "本次生成失败：" + failureReason;
+            }
+            if (failureReason != null && StrUtil.isBlank(displayContent)) {
+                displayContent = "> ⚠ " + aiContent;
+            }
             // Ai response 入库（只有当有内容时才保存）
             if (StrUtil.isNotBlank(aiContent)) {
                 chatHistoryOriginalService.addOriginalChatMessage(appId, aiContent,
@@ -228,7 +261,10 @@ public class JsonMessageStreamHandler {
             if (StrUtil.isNotBlank(displayContent)) {
                 saveOrUpdateDisplay(chatHistoryService, appId, loginUser, displayContent, displayRowId);
             }
-            if (interrupted) {
+            if (failureReason != null) {
+                log.info("模型调用失败，已落库已生成内容，appId: {}, 长度: {}, 原因: {}",
+                        appId, displayContent.length(), failureReason);
+            } else if (interrupted) {
                 log.info("生成被中断，已落库已生成内容，appId: {}, 长度: {}", appId, displayContent.length());
             }
             return StrUtil.isBlank(aiContent) ? null : aiContent;
@@ -247,7 +283,8 @@ public class JsonMessageStreamHandler {
                                           StringBuilder aiResponseStringBuilder,
                                           List<ChatHistoryOriginal> originalChatHistoryList,
                                           Set<String> seenToolNames,
-                                          AtomicBoolean interrupted) {
+                                          AtomicBoolean interrupted,
+                                          AtomicReference<String> errorReason) {
         // 解析 JSON
         StreamMessage streamMessage = JSONUtil.toBean(chunk, StreamMessage.class);
         StreamMessageTypeEnum typeEnum = StreamMessageTypeEnum.getEnumByValue(streamMessage.getType());
@@ -325,6 +362,13 @@ public class JsonMessageStreamHandler {
                 // 中断哨兵：只置位，不返回任何内容（filter 会丢掉空串，前端看不到这一帧）
                 interrupted.set(true);
                 return "";
+            }
+            case ERROR -> {
+                // 错误帧：记下原因供 doOnComplete 落库；同时把原始帧透传给前端，
+                // 让前端能区分「模型不可用」和「网络断开」并给出对应文案。
+                StreamErrorMessage errorMessage = JSONUtil.toBean(chunk, StreamErrorMessage.class);
+                errorReason.set(StrUtil.isBlank(errorMessage.getData()) ? "未知错误" : errorMessage.getData());
+                return chunk;
             }
             case THINKING -> {
                 // 推理过程：直接透传原始 JSON，前端自行解析渲染

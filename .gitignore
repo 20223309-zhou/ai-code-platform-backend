@@ -2,6 +2,7 @@ HELP.md
 target/
 sharding-pro.yml
 application-dev.yml
+docs
 tmp
 .mvn/wrapper/maven-wrapper.jar
 !**/src/main/**/target/

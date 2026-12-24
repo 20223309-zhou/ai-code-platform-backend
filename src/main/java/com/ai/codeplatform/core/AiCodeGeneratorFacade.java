@@ -9,6 +9,7 @@ import com.ai.codeplatform.ai.AiCodeGeneratorServiceFactory;
 import com.ai.codeplatform.ai.model.HtmlCodeResult;
 import com.ai.codeplatform.ai.model.MultiFileCodeResult;
 import com.ai.codeplatform.ai.model.message.AiResponseMessage;
+import com.ai.codeplatform.ai.model.message.StreamErrorMessage;
 import com.ai.codeplatform.ai.model.message.ToolExecutedMessage;
 import com.ai.codeplatform.ai.model.message.ToolRequestMessage;
 import com.ai.codeplatform.ai.model.message.StreamMessageTypeEnum;
@@ -147,6 +148,51 @@ public class AiCodeGeneratorFacade {
     }
 
     /**
+     * 模型侧异常收尾：先发一个错误帧，再正常 complete。
+     *
+     * 为什么不用 {@code sink.error}：那会异常终止连接，最后一帧往往来不及 flush，
+     * 前端只能看到浏览器层的 "network error"，无法区分「模型挂了」和「网断了」，
+     * 也会把「已生成内容 + 失败原因」的落库交给 doOnError 一条路径去处理。
+     * 走正常帧 + complete 后，handler 收到 ERROR 帧即可落库，前端也能拿到确切原因。
+     *
+     * 原因要脱敏：上游异常 message 可能带 URL、key 片段、内网地址，只保留可读的部分。
+     */
+    private void completeAsError(FluxSink<String> sink, Long appId, Throwable error) {
+        cancelGenerationManager.remove(appId);
+        String reason = describeModelError(error);
+        log.error("模型调用失败，appId: {}, 原因: {}", appId, reason, error);
+        sink.next(JSONUtil.toJsonStr(new StreamErrorMessage("MODEL_ERROR", reason)));
+        sink.complete();
+    }
+
+    /**
+     * 把上游异常翻译成一句可以给用户看的原因。
+     *
+     * 只做粗粒度归类，不拼接原始 message 全文：上游 message 常含请求 URL、鉴权头片段、
+     * 内网地址，直接把全文透给前端既难看也有泄露风险。
+     */
+    private String describeModelError(Throwable error) {
+        if (error == null) {
+            return "模型服务暂时不可用，请稍后重试";
+        }
+        String raw = error.getMessage() == null ? "" : error.getMessage().toLowerCase();
+        if (raw.contains("rate limit") || raw.contains("429") || raw.contains("too many")) {
+            return "模型服务限流，请稍后重试";
+        }
+        if (raw.contains("timeout") || raw.contains("timed out") || raw.contains("read timed")) {
+            return "模型响应超时，请稍后重试";
+        }
+        if (raw.contains("401") || raw.contains("403") || raw.contains("unauthorized")) {
+            return "模型服务鉴权失败，请联系管理员";
+        }
+        if (raw.contains("insufficient") || raw.contains("quota") || raw.contains("balance")) {
+            return "模型额度不足，请联系管理员";
+        }
+        String simple = error.getClass().getSimpleName();
+        return "模型服务暂时不可用（" + simple + "），请稍后重试";
+    }
+
+    /**
      * 将 TokenStream 转换为 Flux，并传递工具调用信息
      * @param tokenStream TokenStream 对象
      * @return 流式字符串响应
@@ -244,11 +290,7 @@ public class AiCodeGeneratorFacade {
                             vueProjectBuilder.buildProjectAsync(projectPath);
                         }
                     })
-                    .onError((Throwable error) -> {
-                        cancelGenerationManager.remove(appId);
-                        error.printStackTrace();
-                        sink.error(error);
-                    })
+                    .onError(error -> completeAsError(sink, appId, error))
                     .start();
 
         });
@@ -369,11 +411,7 @@ public class AiCodeGeneratorFacade {
                             log.error("保存失败: {}", e.getMessage());
                         }
                     })
-                    .onError((Throwable error) -> {
-                        cancelGenerationManager.remove(appId);
-                        error.printStackTrace();
-                        sink.error(error);
-                    })
+                    .onError(error -> completeAsError(sink, appId, error))
                     .start();
         });
     }
