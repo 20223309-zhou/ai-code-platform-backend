@@ -5,7 +5,13 @@ import cn.hutool.core.collection.CollUtil;
 import cn.hutool.core.util.StrUtil;
 import com.ai.codeplatform.exception.BusinessException;
 import com.ai.codeplatform.exception.ErrorCode;
+import com.ai.codeplatform.manager.AppResourceCleaner;
+import com.ai.codeplatform.manager.CosManager;
 import com.ai.codeplatform.model.dto.user.UserQueryRequest;
+import com.ai.codeplatform.model.entity.App;
+import com.ai.codeplatform.model.entity.AppAttachment;
+import com.ai.codeplatform.model.entity.ChatHistory;
+import com.ai.codeplatform.model.entity.ChatHistoryOriginal;
 import com.ai.codeplatform.model.enums.UserRoleEnum;
 import com.ai.codeplatform.model.enums.VipEnum;
 import com.ai.codeplatform.model.vo.LoginUserVO;
@@ -14,18 +20,27 @@ import com.mybatisflex.core.query.QueryWrapper;
 import com.mybatisflex.spring.service.impl.ServiceImpl;
 import com.ai.codeplatform.model.entity.User;
 import com.ai.codeplatform.mapper.UserMapper;
+import com.ai.codeplatform.service.AppAttachmentService;
+import com.ai.codeplatform.service.AppService;
+import com.ai.codeplatform.service.ChatHistoryOriginalService;
+import com.ai.codeplatform.service.ChatHistoryService;
 import com.ai.codeplatform.service.UserService;
 import com.ai.codeplatform.service.email.EmailCodeService;
 import com.ai.codeplatform.utils.EmailUtils;
 import jakarta.annotation.Resource;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.util.DigestUtils;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import static com.ai.codeplatform.constant.UserConstant.USER_LOGIN_STATE;
@@ -41,6 +56,34 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User>  implements U
 
     @Resource
     private EmailCodeService emailCodeService;
+
+    /*
+     * 删用户需要级联操作 app / 对话历史 / 附件，但 AppServiceImpl 又依赖 UserService
+     * （扣额度、查登录用户），直接注入会形成循环依赖。
+     * 这里用 @Lazy 打断初始化环：Spring 注入的是一个延迟解析的代理，
+     * 真正调用时（运行时）才去容器取实例，那时两个 Bean 都已完成创建。
+     */
+    @Resource
+    @Lazy
+    private AppService appService;
+
+    @Resource
+    @Lazy
+    private ChatHistoryService chatHistoryService;
+
+    @Resource
+    @Lazy
+    private ChatHistoryOriginalService chatHistoryOriginalService;
+
+    @Resource
+    @Lazy
+    private AppAttachmentService appAttachmentService;
+
+    @Resource
+    private AppResourceCleaner appResourceCleaner;
+
+    @Resource
+    private CosManager cosManager;
 
     /**
      * 用户注册（邮箱必填，需通过邮箱验证码校验）
@@ -186,6 +229,18 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User>  implements U
 
     /**
      * 逻辑删除用户。删除前改写 email，释放唯一索引。
+     *
+     * 级联范围：该用户的全部应用（含对话历史、附件记录）以及它们占用的外部资源
+     * （本地生成/部署目录、COS 封面、COS 聊天图片、用户头像）。
+     *
+     * 分两段执行：
+     * 1. 事务内只做数据库删除，任何一步失败整体回滚，不会出现"应用删了用户还在"的半成品；
+     * 2. 文件与 COS 清理放到事务提交后异步做 —— 它们不可回滚，也不该阻塞删除，
+     *    放在事务里还会让事务持有时间随目录体量线性变长。
+     *
+     * 为什么不用 appService.removeById(appId) 逐个删：
+     * 那是面向"用户主动删除单个应用"的场景，内部每次都要查一次附件、逐条判断 COS 引用计数，
+     * 批量删用户时会退化成 N 次查询。这里一次性按 userId 取全部附件，统一算引用后批量清。
      */
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -208,7 +263,82 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User>  implements U
             }
             log.info("逻辑删除用户 {}，邮箱已改写以释放唯一索引: {} -> {}", userId, originEmail, tombstone);
         }
+
+        // 1. 取出该用户的全部应用与附件，作为两条清理链路的数据来源
+        List<App> apps = appService.list(QueryWrapper.create().eq(App::getUserId, userId));
+        List<AppAttachment> attachments = appAttachmentService.listByUserId(userId);
+
+        // 2. 事务内：删子表再删父表。附件表按 userId 删，比按 appId 逐个删更直接，
+        //    也不会漏掉 appId 已为空的历史脏数据。
+        chatHistoryService.remove(QueryWrapper.create().eq(ChatHistory::getUserId, userId));
+        chatHistoryOriginalService.remove(QueryWrapper.create().eq(ChatHistoryOriginal::getUserId, userId));
+        appAttachmentService.deleteByUserId(userId);
+        if (CollUtil.isNotEmpty(apps)) {
+            appService.remove(QueryWrapper.create().eq(App::getUserId, userId));
+        }
+
+        // 3. 事务提交后再清文件与 COS
+        scheduleResourceCleanupAfterCommit(user, apps, attachments);
+
         return this.removeById(userId);
+    }
+
+    /**
+     * 事务提交后异步清理外部资源。
+     *
+     * 同 createApp 的取名逻辑：必须等提交后再做，否则异步线程读到的库还没落库，
+     * 或者在回滚场景下把资源清了但数据还在。没有活动事务时直接执行。
+     */
+    private void scheduleResourceCleanupAfterCommit(User user, List<App> apps, List<AppAttachment> attachments) {
+        Runnable cleanup = () -> cleanupExternalResources(user, apps, attachments);
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            Thread.ofVirtual().start(cleanup);
+            return;
+        }
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                Thread.ofVirtual().start(cleanup);
+            }
+        });
+    }
+
+    /**
+     * 清理文件系统与 COS。所有失败只记日志：资源残留可以人工清理，
+     * 但用户数据必须已经正确删除，不能因为某个目录删不掉就回滚。
+     */
+    private void cleanupExternalResources(User user, List<App> apps, List<AppAttachment> attachments) {
+        if (CollUtil.isNotEmpty(apps)) {
+            for (App app : apps) {
+                appResourceCleaner.cleanup(app);
+            }
+        }
+        // 附件图：同一 URL 可能被多条记录引用（同一张图多次上传），用 Set 去重后只删一次。
+        // 注意：URL 可能同时被该用户其它应用引用，但那些应用也随本次删除一起没了，
+        // 所以这里不需要再做跨应用引用计数。
+        Set<String> handled = new HashSet<>();
+        if (CollUtil.isNotEmpty(attachments)) {
+            for (AppAttachment attachment : attachments) {
+                String url = attachment.getUrl();
+                if (StrUtil.isBlank(url) || !handled.add(url)) {
+                    continue;
+                }
+                try {
+                    cosManager.deleteObjectByUrl(url);
+                } catch (Exception e) {
+                    log.warn("删除用户附件 COS 对象失败，userId: {}, url: {}, 原因: {}",
+                            user.getId(), url, e.toString());
+                }
+            }
+        }
+        // 用户头像独立于应用，单独清
+        try {
+            appResourceCleaner.cleanupUserAvatar(user.getUserAvatar());
+        } catch (Exception e) {
+            log.warn("删除用户头像失败，userId: {}, 原因: {}", user.getId(), e.toString());
+        }
+        log.info("用户 {} 资源清理完成：应用 {} 个、附件 {} 条",
+                user.getId(), apps == null ? 0 : apps.size(), attachments == null ? 0 : attachments.size());
     }
 
     /**

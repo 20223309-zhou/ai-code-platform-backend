@@ -54,6 +54,22 @@ public interface AppAttachmentService extends IService<AppAttachment> {
     List<AppAttachment> listByAppId(Long appId);
 
     /**
+     * 按用户 id 查全部附件（删除用户时级联清理用）。
+     *
+     * @param userId 用户 id
+     * @return 附件列表
+     */
+    List<AppAttachment> listByUserId(Long userId);
+
+    /**
+     * 按用户 id 逻辑删除全部附件（删除用户时级联）。
+     *
+     * @param userId 用户 id
+     * @return 是否成功
+     */
+    boolean deleteByUserId(Long userId);
+
+    /**
      * 按应用 id 逻辑删除全部附件（删除应用时级联）。
      *
      * @param appId 应用 id

@@ -84,6 +84,29 @@ public class AppAttachmentServiceImpl extends ServiceImpl<AppAttachmentMapper, A
     }
 
     @Override
+    public List<AppAttachment> listByUserId(Long userId) {
+        if (userId == null || userId <= 0) {
+            return List.of();
+        }
+        QueryWrapper queryWrapper = QueryWrapper.create()
+                .eq(AppAttachment::getUserId, userId)
+                .orderBy(AppAttachment::getCreateTime, true)
+                .orderBy(AppAttachment::getId, true);
+        List<AppAttachment> list = this.list(queryWrapper);
+        return CollUtil.isEmpty(list) ? List.of() : list;
+    }
+
+    @Override
+    public boolean deleteByUserId(Long userId) {
+        if (userId == null || userId <= 0) {
+            return false;
+        }
+        QueryWrapper queryWrapper = QueryWrapper.create()
+                .eq(AppAttachment::getUserId, userId);
+        return this.remove(queryWrapper);
+    }
+
+    @Override
     public boolean deleteByAppId(Long appId) {
         if (appId == null || appId <= 0) {
             return false;

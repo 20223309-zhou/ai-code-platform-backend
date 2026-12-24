@@ -16,6 +16,7 @@ import com.ai.codeplatform.constant.AppConstant;
 import com.ai.codeplatform.constant.UserConstant;
 import com.ai.codeplatform.exception.BusinessException;
 import com.ai.codeplatform.exception.ErrorCode;
+import com.ai.codeplatform.manager.AppResourceCleaner;
 import com.ai.codeplatform.manager.CancelGenerationManager;
 import com.ai.codeplatform.manager.CosManager;
 import com.ai.codeplatform.model.dto.app.*;
@@ -114,6 +115,9 @@ public class AppController {
 
     @Resource
     private ChatHistoryOriginalService chatHistoryOriginalService;
+
+    @Resource
+    private AppResourceCleaner appResourceCleaner;
 
     /**
      * 下载应用代码
@@ -898,46 +902,7 @@ public class AppController {
      * @param app 删除前的应用快照（删完库之后 codeGenType / deployKey 就拿不到了）
      */
     private void cleanupAppResources(App app) {
-        // 1. 删除本地应用目录
-        String dirName = app.getCodeGenType() + "_" + app.getId();
-        String outputDir = AppConstant.CODE_OUTPUT_ROOT_DIR + File.separator + dirName;
-        boolean exist = FileUtil.exist(new File(outputDir));
-        if (!exist) {
-            log.info("不存在的应用输出目录：{}", outputDir);
-        } else {
-            boolean del = FileUtil.del(outputDir);
-            if (!del) {
-                log.warn("删除应用输出目录失败，应用目录：{}", outputDir);
-            } else {
-                log.info("删除应用输出目录成功，应用目录：{}", outputDir);
-            }
-        }
-        // 2. 删除部署目录
-        if (app.getDeployKey() == null) {
-            log.info("应用未部署，不存在部署密钥,不需要删除部署目录");
-        } else {
-            String deployDir = AppConstant.CODE_DEPLOY_ROOT_DIR + File.separator + app.getDeployKey();
-            boolean isExist = FileUtil.exist(new File(deployDir));
-            if (!isExist) {
-                log.info("不存在的应用部署目录：{}", deployDir);
-            } else {
-                boolean resultDel = FileUtil.del(deployDir);
-                if (!resultDel) {
-                    log.warn("删除应用部署文件失败，部署目录：{}", deployDir);
-                } else {
-                    log.info("删除应用部署文件成功，部署目录：{}", deployDir);
-                }
-            }
-        }
-        // 3. 删除 COS 上的应用封面截图。
-        String cover = app.getCover();
-        if (StrUtil.isBlank(cover)) {
-            log.info("应用无封面，跳过 COS 清理，应用ID：{}", app.getId());
-        } else if (cosManager.deleteObjectByUrl(cover)) {
-            log.info("删除应用封面成功，应用ID：{}，封面：{}", app.getId(), cover);
-        } else {
-            log.warn("删除应用封面失败，应用ID：{}，封面：{}", app.getId(), cover);
-        }
+        appResourceCleaner.cleanup(app);
     }
 
     /**
