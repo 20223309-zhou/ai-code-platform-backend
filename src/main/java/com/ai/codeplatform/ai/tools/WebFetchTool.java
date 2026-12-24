@@ -37,25 +37,27 @@ import java.util.regex.Pattern;
 /**
  * 网页抓取工具：给模型提供「看别人的网站、提炼设计特征」的能力。
  *
- * <h2>为什么不用正则去标签</h2>
+ * 为什么不用正则去标签
+ *
  * 旧实现用 {@code <[^>]+>} 粗暴剥离标签，有三个硬伤：
- * <ul>
- *   <li>HTML 实体不解码，{@code &nbsp;} / {@code &amp;} / {@code &#x27;} 原样进入 prompt；</li>
- *   <li>正文里出现 {@code a < b} 会被当成标签误删；</li>
- *   <li>属性值里的 {@code >} 会让标签提前截断。</li>
- * </ul>
+ *
+ * - HTML 实体不解码，{@code &nbsp;} / {@code &amp;} / {@code &#x27;} 原样进入 prompt；
+ * - 正文里出现 {@code a < b} 会被当成标签误删；
+ * - 属性值里的 {@code >} 会让标签提前截断。
  * 改用 jsoup（项目早已引入依赖），顺带能拿到 DOM 结构、meta 标签、样式表链接。
  *
- * <h2>为什么要把「设计特征」抽出来</h2>
+ * 为什么要把「设计特征」抽出来
+ *
  * 这个工具的使用场景是「参考这个站的设计风格」，而模型真正需要的不是 8000 字符的
  * 噪声正文，而是标题、描述、主色、字体、区域结构。抽出这些之后单次返回体积从数千字符
  * 降到几百字符，模型看得更准，也顺带减轻了对话记忆的写回压力。
  *
- * <h2>SSRF 防护</h2>
+ * SSRF 防护
+ *
  * 字符串前缀匹配（{@code host.startsWith("10.")}）防不住任何真正的绕过：
  * {@code 169.254.169.254}（云元数据）、{@code [::1]}、{@code 2130706433}（十进制 IP）、
- * {@code 127.0.0.1.nip.io}（DNS 指回本机）都能穿过去。这里改为<b>先解析 DNS，再按
- * InetAddress 的类型判定</b>，并且重定向的每一跳都重新校验 —— 否则一个 302 跳到元数据服务
+ * {@code 127.0.0.1.nip.io}（DNS 指回本机）都能穿过去。这里改为先解析 DNS，再按
+ * InetAddress 的类型判定，并且重定向的每一跳都重新校验 —— 否则一个 302 跳到元数据服务
  * 就绕过了全部检查。
  */
 @Slf4j
@@ -300,7 +302,7 @@ public class WebFetchTool extends BaseTool {
 
     /**
      * 手动跟随重定向：每一跳都重新做地址校验。
-     * <p>用 {@code Redirect.NORMAL} 让 JDK 自己跟，等于把「重定向到 169.254.169.254」这条
+     * 用 {@code Redirect.NORMAL} 让 JDK 自己跟，等于把「重定向到 169.254.169.254」这条
      * SSRF 路径直接开出来 —— 校验只发生在第一次请求上。
      *
      * @param cssOnly true 时只接受 text/css，避免把 HTML 当样式表塞进颜色统计
@@ -398,7 +400,7 @@ public class WebFetchTool extends BaseTool {
 
     /**
      * 解析域名后逐个校验地址，任一命中内网/保留段就拒绝。
-     * <p>这样写法能覆盖 {@code 127.0.0.1.nip.io}（域名指回本机）、
+     * 这样写法能覆盖 {@code 127.0.0.1.nip.io}（域名指回本机）、
      * {@code 2130706433}（十进制 IP）、{@code [::1]} 这类字符串匹配防不住的输入。
      */
     private void assertPublicHost(String host) throws FetchException {
@@ -497,8 +499,8 @@ public class WebFetchTool extends BaseTool {
     }
 
     /**
-     * 编码探测：Content-Type 的 charset → {@code <meta charset>} → UTF-8。
-     * <p>旧实现写死 UTF-8，GBK 的中文站点整页乱码。
+     * 编码探测：Content-Type 的 charset → 页面 meta charset 声明 → UTF-8。
+     * 旧实现写死 UTF-8，GBK 的中文站点整页乱码。
      */
     private Charset detectCharset(byte[] body, String contentType) {
         String declared = null;

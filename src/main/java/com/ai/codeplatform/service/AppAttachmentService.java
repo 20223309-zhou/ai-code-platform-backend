@@ -12,7 +12,6 @@ public interface AppAttachmentService extends IService<AppAttachment> {
 
     /**
      * 统计某个用户的一组图片 URL 是否归属于该用户（用于删除应用时判断能否清理 COS 对象）。
-     * <p>
      * 同一个 URL 可能被多条附件记录引用（同一张图被多次上传），所以按 URL 查时可能返回多条。
      *
      * @param userId 用户 id

@@ -197,7 +197,6 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
 
     /**
      * 事务提交后触发异步取名。
-     * <p>
      * 不能直接在 createApp 里起线程：它带 @Transactional，刚插入的行对其它连接不可见，
      * 异步线程此时 update 会命中 0 行。afterCommit 保证拿到的是已提交的数据。
      */
@@ -363,13 +362,12 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
         serializableContents.add(textMap);
         // 附件留痕用的待写入记录，等第 10 步拿到用户消息行 id 后再回填关联并落库
         List<AppAttachment> pendingAttachments = new ArrayList<>();
-        // 7.1 方案阶段已上传、需复用的图片：不再上传 COS，直接复用 URL（「只传一次」）
-        //     注意：为方案阶段先落 COS 的图片可能因为用户放弃创建而残留（plan_photo/ 前缀），
-        //     建议对 COS 上 plan_photo/ 配置生命周期规则定期清理，而不是在这里写异步删除。
+        // 7.1 方案阶段已上传、需复用的图片：服务端复制一份到长期目录后复用，不重复上传。
+        //     为什么不能直接引用 plan_photo/ 的地址：该前缀由 PlanPhotoCleanupTask 每 20 分钟
+        //     全量清理，而附件需要长期可读；因此先复制到 chat_photo/{userId}/，再引用新地址。
         if (imageUrls != null) {
             // 复用 URL 来自客户端，必须校验：只接受本站 COS 且落在该用户自己的 plan_photo 目录下，
             // 否则可被用来注入任意外链（SSRF）或引用他人图片。
-            // key 形如 "/plan_photo/{userId}/{file}"（host 不带宽尾斜杠，故前缀需带前导 /）。
             String allowedPrefix = "/plan_photo/" + loginUser.getId() + "/";
             for (String imageUrl : imageUrls) {
                 if (StrUtil.isBlank(imageUrl)) {
@@ -379,21 +377,33 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
                     log.warn("忽略不合法的复用图片 URL，appId: {}, url: {}", appId, imageUrl);
                     continue;
                 }
-                contents.add(new ImageContent(imageUrl));
                 String imageSuffix = imageUrl.substring(imageUrl.lastIndexOf(".") + 1);
+                String sourceKey = cosManager.toObjectKey(imageUrl);
+                String stableUrl;
+                try {
+                    String destKey = "chat_photo/" + loginUser.getId() + "/"
+                            + UUID.randomUUID().toString().replace("-", "") + "." + imageSuffix;
+                    stableUrl = cosManager.copyObject(sourceKey, destKey);
+                } catch (Exception e) {
+                    // 复制失败多半是源对象已被清理任务删掉：跳过这张图，不让整次生成失败
+                    log.warn("复制方案图片到长期目录失败，跳过该图。appId: {}, url: {}, 原因: {}",
+                            appId, imageUrl, e.toString());
+                    continue;
+                }
+                contents.add(new ImageContent(stableUrl));
                 Map<String, Object> contentMap = new HashMap<>();
                 contentMap.put("type", "image");
                 contentMap.put("mimeType", "image/" + imageSuffix);
-                contentMap.put("url", imageUrl);
+                contentMap.put("url", stableUrl);
                 serializableContents.add(contentMap);
 
                 pendingAttachments.add(AppAttachment.builder()
                         .appId(appId)
                         .userId(loginUser.getId())
-                        .fileName(extractFileNameFromUrl(imageUrl))
+                        .fileName(extractFileNameFromUrl(sourceKey))
                         .fileType("image")
                         .mimeType("image/" + imageSuffix)
-                        .url(imageUrl)
+                        .url(stableUrl)
                         .fileSize(0L)
                         .status("used")
                         .build());

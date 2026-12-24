@@ -46,7 +46,6 @@ public interface UserService extends IService<User> {
 
     /**
      * 用户登录，支持「账号」或「邮箱」二选一
-     * <p>
      * 判别规则：入参含 {@code @} 视为邮箱（只查 email 且要求 emailVerified=1），
      * 否则视为账号。这样可避免 userAccount 与 email 两列各自唯一、跨列不互斥导致的撞号。
      *

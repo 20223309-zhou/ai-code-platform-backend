@@ -8,7 +8,7 @@ public class ResultUtils {
      * 成功
      *
      * @param data 数据
-     * @param <T>  数据类型
+     * @param T    泛型参数
      * @return 响应
      */
     public static <T> BaseResponse<T> success(T data) {

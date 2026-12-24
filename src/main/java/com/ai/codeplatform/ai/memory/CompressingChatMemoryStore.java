@@ -18,39 +18,39 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * 对话记忆存储装饰器：<b>写侧压缩 + 写入容错</b>。
+ * 对话记忆存储装饰器：写侧压缩 + 写入容错。
  *
- * <h2>为什么需要压缩</h2>
- * langchain4j 的 {@code MessageWindowChatMemory} 是<b>无状态</b>的：每次 {@code add()} 都是
+ * 为什么需要压缩
+ *
+ * langchain4j 的 {@code MessageWindowChatMemory} 是无状态的：每次 {@code add()} 都是
  * 「{@code store.getMessages} 读全量 → 追加一条 → {@code store.updateMessages} 全量写回」。
  * 而一轮代码生成里 98% 的消息是工具 request/result，其中 {@code readFile} / {@code readDir} /
- * {@code fetchWebPage} 的结果动辄上万字符，于是<b>每次</b>写回都是几百 KB 的 SETEX。
- * <p>
+ * {@code fetchWebPage} 的结果动辄上万字符，于是每次写回都是几百 KB 的 SETEX。
  * 实测重构一个老项目：冷启动回放 36 条历史（62K tokens）后，payload 基线就是 300KB 左右，
  * 之后每次工具结果入记忆都在这个基线上再加一份，最终在跨机 Redis 上撞到 Jedis 的
  * socket 读超时（2 秒，且该超时在 {@code RedisChatMemoryStore} 里写死，不受
  * {@code spring.data.redis.timeout} 影响）。
  *
- * <h2>压什么、不压什么</h2>
- * 只压「读」类工具的历史结果，并且<b>最近 keepFullResults 条保留全文</b>：
+ * 压什么、不压什么
+ *
+ * 只压「读」类工具的历史结果，并且最近 keepFullResults 条保留全文：
  * 正在改的那个文件需要模型能直接看到内容，压掉会让它反复 readFile，反而更慢更贵。
- * <p>
  * {@code id} 与 {@code toolName} 原样保留，只替换 {@code text} —— 丢掉消息或 id 会破坏
  * tool_calls 配对，模型下一轮直接报 400。
  *
- * <h2>压缩的代价（必须知情）</h2>
+ * 压缩的代价（必须知情）
+ *
  * 记忆里没有常驻列表，模型每一轮都会重新 {@code getMessages} 读 Redis ——
- * <b>写进去什么，下一轮就看到什么</b>。所以压缩会改变模型可见的历史：它在冷启动恢复后
+ * 写进去什么，下一轮就看到什么。所以压缩会改变模型可见的历史：它在冷启动恢复后
  * 只能看到「读过哪个文件、多少行」，看不到文件全文，需要时得重新调用工具。
  * 这是换取 payload 从 300KB 降到几十 KB 的必要代价。
  *
- * <h2>容错边界</h2>
- * <ul>
- *   <li><b>写</b>失败只记 WARN：内容此刻已经流式发给用户了，副本没落盘不该让整个请求以 500 结束；
- *       真正的真相源是 MySQL，下次冷启动会重新回放。</li>
- *   <li><b>读</b>失败照常抛出：{@code add()} 的实现是「先读全量、再追加、再全量写回」，
- *       读失败若被吞成空列表，紧接着那次写就会把历史全覆盖掉。宁可这次请求失败。</li>
- * </ul>
+ * 容错边界
+ *
+ * - 写失败只记 WARN：内容此刻已经流式发给用户了，副本没落盘不该让整个请求以 500 结束；
+ *   真正的真相源是 MySQL，下次冷启动会重新回放。
+ * - 读失败照常抛出：{@code add()} 的实现是「先读全量、再追加、再全量写回」，
+ *   读失败若被吞成空列表，紧接着那次写就会把历史全覆盖掉。宁可这次请求失败。
  */
 @Slf4j
 public class CompressingChatMemoryStore implements ChatMemoryStore {
@@ -116,7 +116,6 @@ public class CompressingChatMemoryStore implements ChatMemoryStore {
 
     /**
      * 把列表中"历史"的读类工具结果替换成摘要。
-     * <p>
      * 不修改入参列表：调用方（{@code MessageWindowChatMemory}）传进来的可能是它自己构造的副本，
      * 但万一将来换成直接传内部列表，原地改会顺手污染模型上下文。
      */

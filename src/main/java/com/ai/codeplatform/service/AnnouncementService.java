@@ -15,7 +15,6 @@ public interface AnnouncementService extends IService<Announcement> {
 
     /**
      * 用户端可见的公告：已发布 + 已到发布时间 + 未过期。
-     * <p>
      * 三个条件缺一不可 —— 只看 status 会把定时发布和已过期的一起放出来。
      *
      * @return 按置顶、发布时间倒序，最多 20 条

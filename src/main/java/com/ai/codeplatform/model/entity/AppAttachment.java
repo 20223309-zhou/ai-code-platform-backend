@@ -16,12 +16,13 @@ import java.time.LocalDateTime;
 
 /**
  * 用户上传附件 实体类。
+ *
  * 独立登记每一次附件上传，并记录它挂在哪条用户提示词上。
  * 同一条提示词在两张历史表里各有一行，故两个关联 id 都记：
- * <ul>
- *   <li>{@code chatHistoryId} —— chat_history 行（前端展示用）</li>
- *   <li>{@code chatHistoryOriginalId} —— chat_history_original 行（记忆回放用）</li>
- * </ul>
+ *
+ * - {@code chatHistoryId} —— chat_history 行（前端展示用）
+ * - {@code chatHistoryOriginalId} —— chat_history_original 行（记忆回放用）
+ *
  * 表结构见 sql/2026-12-23_add_app_attachment.sql。
  */
 @Data

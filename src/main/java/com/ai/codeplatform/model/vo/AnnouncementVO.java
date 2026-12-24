@@ -8,7 +8,6 @@ import java.time.LocalDateTime;
 
 /**
  * 用户端可见的公告。
- * <p>
  * 故意不给 createUserId / status 这些管理字段 —— 用户端只需要渲染弹窗，
  * 少传字段也少一个泄露面。
  */

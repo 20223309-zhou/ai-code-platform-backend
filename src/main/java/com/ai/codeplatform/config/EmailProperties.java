@@ -9,7 +9,6 @@ import java.util.List;
 
 /**
  * 邮箱验证码相关配置（app.mail）
- * <p>
  * 限流阈值全部给了默认值，yml 里可以只覆盖需要的项。
  */
 @Data

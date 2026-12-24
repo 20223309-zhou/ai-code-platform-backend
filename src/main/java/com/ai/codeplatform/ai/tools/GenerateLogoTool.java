@@ -107,7 +107,6 @@ public class GenerateLogoTool extends BaseTool {
 
     /**
      * 校验并归一化颜色。
-     * <p>
      * 直接信任模型传来的字符串会把非法属性写进 SVG（如 "blue" / "#4F7CFF "），
      * 渲染时颜色丢失甚至整段失效，因此这里统一收敛成 #RRGGBB。
      */
@@ -208,7 +207,6 @@ public class GenerateLogoTool extends BaseTool {
 
     /**
      * 从 Iconify 搜索并获取 SVG 代码。
-     * <p>
      * 🔴 改色必须用 Iconify 的 ?color= 参数：它知道哪些图形是描边、哪些是填充。
      * 曾经的实现用正则把所有 fill 替换成主色，会把 fill="none" 也一起改掉，
      * 导致 Tabler / Lucide / Phosphor 这类描边图标全部变成实心色块。
@@ -279,7 +277,7 @@ public class GenerateLogoTool extends BaseTool {
     }
 
     /**
-     * 提取 <svg> 标签内部的内容（去掉 <svg ...> 和 </svg>）
+     * 提取 SVG 标签内部的内容（去掉开标签和闭标签）
      */
     private String extractSvgContent(String svg) {
         int start = svg.indexOf('>');

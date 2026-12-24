@@ -147,9 +147,9 @@ public class AiCodeGeneratorFacade {
     }
 
     /**
-     * 将 TokenStream 转换为 Flux<String>，并传递工具调用信息
+     * 将 TokenStream 转换为 Flux，并传递工具调用信息
      * @param tokenStream TokenStream 对象
-     * @return Flux<String> 流式响应
+     * @return 流式字符串响应
      */
     private Flux<String> processTokenStream(TokenStream tokenStream, Long appId, String modelName) {
         // 标记本轮生成中 AI 是否已自行调用构建工具（buildVueProject）
@@ -378,43 +378,9 @@ public class AiCodeGeneratorFacade {
         });
     }
 
-//    /**
-//     * 通用流式代码处理方法（使用 appId）
-//     *
-//     * @param codeStream  代码流
-//     * @param codeGenType 代码生成类型
-//     * @param appId       应用 ID
-//     * @return 流式响应
-//     */
-//    private Flux<String> processCodeStream(Flux<String> codeStream, CodeGenTypeEnum codeGenType, Long appId) {
-//        StringBuilder codeBuilder = new StringBuilder();
-//        return codeStream
-//                .takeWhile(chunk -> !cancelGenerationManager.isCancelled(appId))
-//                .doOnNext(chunk -> {
-//                    codeBuilder.append(chunk);
-//                })
-//                .doOnComplete(() -> {
-//                    cancelGenerationManager.remove(appId);
-//                    if (cancelGenerationManager.isCancelled(appId)) {
-//                        return;
-//                    }
-//                    try {
-//                        String completeCode = codeBuilder.toString();
-//                        Object parsedResult = CodeParserExecutor.executeParser(completeCode, codeGenType);
-//                        File savedDir = CodeFileSaverExecutor.executeSaver(parsedResult, codeGenType, appId);
-//                        log.info("保存成功，路径为：" + savedDir.getAbsolutePath());
-//                    } catch (Exception e) {
-//                        log.error("保存失败: {}", e.getMessage());
-//                    }
-//                })
-//                .doOnCancel(() -> cancelGenerationManager.remove(appId))
-//                .doOnError(e -> cancelGenerationManager.remove(appId));
-//    }
-
     /**
      * 从多模态 UserMessage 中提取纯文本内容（忽略图片等二进制内容），
      * 用于作为 {@code @UserMessage String} 参数传给 AI 服务。
-     * <p>
      * 注意：不能使用 {@code UserMessage.singleText()}，该方法在含图片的多模态消息上会抛出异常。
      * 图片由 {@link AiCodeGeneratorServiceFactory#addUserImagesToMemory} 单独注入 ChatMemory。
      *

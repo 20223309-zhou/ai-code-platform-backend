@@ -113,7 +113,6 @@ public class VueProjectBuilder {
 
     /**
      * 兜底修正 dist/index.html 里的资源引用路径。
-     * <p>
      * 预览地址是 {@code /api/static/{dir}/dist/index.html}，属于子路径访问。
      * 只要 index.html 里写的是绝对路径 {@code /assets/x.css}，浏览器就会去站点根取，
      * 结果 404 + 预览空白。{@code --base=./} 已能覆盖绝大多数情况，
@@ -140,7 +139,6 @@ public class VueProjectBuilder {
 
     /**
      * 执行命令并捕获完整输出
-     * <p>
      * 使用 ProcessBuilder 合并 stderr 到 stdout（redirectErrorStream），
      * 只需读一个流且不会因缓冲区写满导致进程死锁。
      *

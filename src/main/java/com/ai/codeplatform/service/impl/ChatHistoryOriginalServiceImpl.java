@@ -168,7 +168,6 @@ public class ChatHistoryOriginalServiceImpl extends ServiceImpl<ChatHistoryOrigi
 
     /**
      * 加载原始对话历史到内存（推荐入口）。
-     * <p>
      * 走配置的 token 预算策略，保证回放窗口内一定包含 user / ai 语义主线。
      *
      * @param appId      应用 ID
@@ -216,25 +215,20 @@ public class ChatHistoryOriginalServiceImpl extends ServiceImpl<ChatHistoryOrigi
 
     /**
      * 按 token 预算回放历史记录（方案 C：语义主线优先 + 工具细节按预算回填）。
-     * <p>
      * 为什么不用"取最新 N 条"：实测一轮对话产生 106 条记录，其中 104 条是工具
      * request/result（占 98%），只有 1 条 user + 1 条 ai。取最新 20 条的结果就是
      * 10 组孤立的工具碎片，用户最初的需求永远读不回来 —— AI 表现为"隔一会儿就失忆"。
-     * <p>
      * 本方法的优先级：
-     * <ol>
-     *   <li>P0：首轮 user（原始需求）无条件保留 —— 整场会话的语义锚点</li>
-     *   <li>P1：最近 {@code keepUserAiRounds} 轮的 user / ai —— 极便宜但承载全部语义</li>
-     *   <li>P2：最近 {@code keepToolRounds} 轮的完整工具记录对 —— 在剩余预算内从新往老回填</li>
-     * </ol>
-     * <p>
+     *
+     *   - P0：首轮 user（原始需求）无条件保留 —— 整场会话的语义锚点
+     *   - P1：最近 {@code keepUserAiRounds} 轮的 user / ai —— 极便宜但承载全部语义
+     *   - P2：最近 {@code keepToolRounds} 轮的完整工具记录对 —— 在剩余预算内从新往老回填
      * 工具调用报文合法性由分块配对保证（见下方实现），不再依赖旧实现的"边缘检查 +1"：
-     * <ul>
-     *   <li>孤立的 TOOL_EXECUTION_REQUEST（无结果）会被丢弃 —— 否则形成悬空 tool_calls，模型报 400</li>
-     *   <li>孤立的 TOOL_EXECUTION_RESULT（请求在窗口外）会被丢弃 —— 否则 role 'tool' 无前置 tool_calls</li>
-     *   <li>模型一次发出的并行 tool_calls（reqA,reqB,reqC,resA,resB,resC）<b>整批取舍</b>，
-     *       不会出现只留 reqC 的情况</li>
-     * </ul>
+     *
+     *   - 孤立的 TOOL_EXECUTION_REQUEST（无结果）会被丢弃 —— 否则形成悬空 tool_calls，模型报 400
+     *   - 孤立的 TOOL_EXECUTION_RESULT（请求在窗口外）会被丢弃 —— 否则 role 'tool' 无前置 tool_calls
+     *   - 模型一次发出的并行 tool_calls（reqA,reqB,reqC,resA,resB,resC）整批取舍，
+     *       不会出现只留 reqC 的情况
      *
      * @param appId     应用ID
      * @param scanLimit 扫描窗口上限（记录条数）
@@ -441,7 +435,6 @@ public class ChatHistoryOriginalServiceImpl extends ServiceImpl<ChatHistoryOrigi
 
     /**
      * 批量估算回放窗口内 user 消息的附件正文 token 开销。
-     * <p>
      * message JSON 只存附件引用，正文在 app_attachment.content。若预算估算不把正文算进去，
      * 带大附件的 user 消息会被严重低估，回放时反而撑爆上下文。这里一次批量查表后按
      * chatHistoryOriginalId 归组，避免 N+1。
@@ -611,11 +604,9 @@ public class ChatHistoryOriginalServiceImpl extends ServiceImpl<ChatHistoryOrigi
 
     /**
      * 还原一条 user 消息为 Content 列表。
-     * <p>
      * 新数据（附件留痕后）：message JSON 只保留用户原话 + 附件引用（文件名/类型），
      * 附件全文（文本）在 {@code app_attachment.content}，按 {@code chatHistoryOriginalId}
      * 反查还原。这样 chat_history 行不再被附件正文撑大，也避免回放时同一份内容重复计费。
-     * <p>
      * 旧数据（附件留痕前）：message JSON 里直接内联了附件全文，附件表无记录，
      * 退回 {@link #deserializeContents(String)} 按旧格式解析。
      *

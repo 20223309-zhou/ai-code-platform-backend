@@ -170,7 +170,6 @@ public class AppController {
      * 前端拿到方案后让用户选择或自定义，选择结果拼进 prompt，再走 /add + /chat/gen/code。
      * 用户关掉页面再回来也不会卡在半截的 SSE 连接上。
      *
-     * @param appPlanRequest 应用描述
      * @return 方案列表
      */
     @AuthCheck(mustRole = UserConstant.DEFAULT_ROLE)
@@ -330,7 +329,7 @@ public class AppController {
 
     /**
      * 换方案：清空当前应用的生成产物，让下一轮从零开始。
-     * 只删 {@code code_output} 下的工作目录，<b>不动 code_deploy</b> —— 已部署的线上版本
+     * 只删 {@code code_output} 下的工作目录，不动 code_deploy —— 已部署的线上版本
      * 删掉就是站点直接 404，而用户只是想换个方向重做，并没打算把应用下线。
      * 目录名由 {@code codeGenType + "_" + appId} 派生，不接受客户端传路径；
      * 另外再做一次 canonicalPath 校验，防止拼接结果意外越出工作区。

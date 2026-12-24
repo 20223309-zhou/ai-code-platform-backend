@@ -16,11 +16,9 @@ import java.util.Locale;
 
 /**
  * 前端工程构建工具（Vue / React 通用）
- * <p>
  * 名字里的 Vue 是历史原因：方法名 {@code buildVueProject} 已被两个系统提示词引用，
  * 改名会连带改动提示词和工具注册，收益不大。实际执行的是 {@code npm install + npm run build}，
  * 与框架无关 —— React 工程模式复用同一套构建链路。
- * <p>
  * 把构建能力交给 AI：代码生成/修改完成后由 AI 自行调用构建验证，
  * 构建失败时错误日志会返回给 AI，由其分析原因、修复代码、重新构建，
  * 形成"生成 → 构建 → 修复"的闭环，替代原先"响应结束后后端盲构建"的模式。
@@ -31,7 +29,6 @@ public class BuildVueProjectTool extends BaseTool {
 
     /**
      * 疑似"缺少依赖"的关键字。
-     * <p>
      * 匹配前统一转小写：Vite 的报错是 {@code [vite]: Rollup failed to resolve import "x" from "y"}
      * （小写 f），而旧代码里写的是 {@code "Failed to resolve"}（大写 F），
      * 大小写敏感导致这类失败从来命中不了，也就从来不会触发自动重装。
@@ -81,7 +78,6 @@ public class BuildVueProjectTool extends BaseTool {
 
     /**
      * 检查 {@code package.json} 里声明的依赖是否都已在 {@code node_modules} 落地。
-     * <p>
      * 比"匹配构建报错文案"可靠得多：不依赖 Vite/Rollup 的错误格式，也不受大小写影响。
      * 注意 npm 在版本冲突时会把包放进嵌套的 node_modules，这里只查顶层；
      * 误判为"缺"的代价是多执行一次幂等的 {@code npm install}，可以接受。

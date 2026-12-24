@@ -10,14 +10,14 @@ import org.springframework.context.annotation.Scope;
 
 /**
  * 方案预选模型配置。
+ *
  * 为什么要单独一套配置，而不是复用 {@code routing-chat-model}：
- * <ul>
- *   <li>路由模型只输出一个枚举值，{@code max-tokens: 100} 足够；</li>
- *   <li>方案预选要输出 1~3 个方案的完整 JSON（标题/风格/布局/描述/标签），
- *       100 token 会被直接截断，必须单独放大到 2000；</li>
- *   <li>两者语义也不同：路由是分类任务，方案是生成任务。</li>
- * </ul>
- * <p>
+ *
+ * - 路由模型只输出一个枚举值，{@code max-tokens: 100} 足够；
+ * - 方案预选要输出 1~3 个方案的完整 JSON（标题/风格/布局/描述/标签），
+ *   100 token 会被直接截断，必须单独放大到 2000；
+ * - 两者语义也不同：路由是分类任务，方案是生成任务。
+ *
  * 为什么不再用推理模型：{@code AppPlanService} 是一次纯文本 + 结构化输出的轻量调用，
  * 不挂工具、不挂记忆、不挂 RAG。之前注入 {@code deepseekChatModelPrototype}，
  * 导致方案生成依赖 DeepSeek 的 key —— 一旦这个 key 失效，所有应用（与生成类型无关）

@@ -20,8 +20,7 @@ public final class EmailUtils {
 
     /**
      * 允许注册的公共邮箱域名白名单。
-     * <p>
-     * 这里刻意用<b>白名单而不是黑名单</b>：一次性邮箱域名有几千个且天天新增，黑名单永远追不上。
+     * 这里刻意用白名单而不是黑名单：一次性邮箱域名有几千个且天天新增，黑名单永远追不上。
      * 白名单的代价是会拦掉企业自有域名，需要时按需追加即可。
      */
     private static final Set<String> ALLOWED_DOMAINS = Set.of(
@@ -46,7 +45,6 @@ public final class EmailUtils {
 
     /**
      * 归一化：去空格 → 转小写 → Gmail 去掉 +后缀 与 点号。
-     * <p>
      * 必须归一化后再入库，否则 a@qq.com / A@qq.com、a+x@gmail.com / a.x@gmail.com
      * 会被当成不同账号，唯一索引形同虚设。
      *

@@ -16,15 +16,14 @@ import java.util.Set;
 
 /**
  * 邮箱验证码：Redis 存取 + 发送冷却 + 每日配额 + 校验失败计数。
- * <p>
+ *
  * Redis key 约定（沿用项目里 {@code captcha:{uuid}} 的风格）：
- * <pre>
- * email:verify:{scene}:{email}   验证码本体，TTL = code-expire-minutes
- * email:send:cd:{email}          发送冷却，TTL = send-cooldown-seconds
- * email:send:quota:{email}       该邮箱当日发送次数，TTL 24h
- * email:send:ip:{ip}             该 IP 当日发送次数，TTL 24h
- * email:verify:fail:{email}      连续校验失败次数，TTL 10min
- * </pre>
+ *
+ * - email:verify:{scene}:{email}   验证码本体，TTL = code-expire-minutes
+ * - email:send:cd:{email}          发送冷却，TTL = send-cooldown-seconds
+ * - email:send:quota:{email}       该邮箱当日发送次数，TTL 24h
+ * - email:send:ip:{ip}             该 IP 当日发送次数，TTL 24h
+ * - email:verify:fail:{email}      连续校验失败次数，TTL 10min
  */
 @Slf4j
 @Service
@@ -123,7 +122,7 @@ public class EmailCodeService {
     }
 
     /**
-     * 校验邮箱验证码。验证码<b>一次性</b>，校验通过立即作废。
+     * 校验邮箱验证码。验证码一次性，校验通过立即作废。
      */
     public void verifyCode(String scene, String email, String inputCode) {
         if (StrUtil.isBlank(inputCode)) {

@@ -83,7 +83,6 @@ public class AiCodeGeneratorServiceFactory {
 
     /**
      * 对话记忆缓存：按 appId 共享（与生成类型、所选模型无关），保证切换模型时上下文连续。
-     * <p>
      * 使用 Caffeine 有界缓存，避免此前 {@code ConcurrentHashMap} 永不清理导致的内存泄漏；
      * 记忆本体持久化在 Redis(chatMemoryStore)，实例被淘汰后可按需重新加载。
      */
@@ -213,7 +212,6 @@ public class AiCodeGeneratorServiceFactory {
 
     /**
      * 获取（或创建）appId 对应的对话记忆。
-     * <p>
      * 使用 Caffeine 的 {@code get(key, mappingFunction)}，保证并发下同一 appId 只加载一次历史，
      * 避免"切换模型/类型时重复加载历史导致消息重复"。
      */
@@ -275,14 +273,12 @@ public class AiCodeGeneratorServiceFactory {
 
     /**
      * 方案预选服务（创建应用前给用户挑设计方案）。
-     * <p>
      * 刻意用单例 + plan 模型（{@code planChatModelPrototype}）+ 零装配（无 tools / 无 ChatMemory / 无 RAG）：
-     * <ul>
-     *   <li>方案阶段不能产生副作用，挂 tool 会让模型直接开始写文件</li>
-     *   <li>不需要隔离并发 —— 一次调用只出几百 token，耗时 1~2 秒，频率极低</li>
-     *   <li>必须是单例：每个 ChatModel 实例内部都会建一套线程池（非守护线程），
-     *       每次请求 new 一个会持续泄漏线程</li>
-     * </ul>
+     *
+     *   - 方案阶段不能产生副作用，挂 tool 会让模型直接开始写文件
+     *   - 不需要隔离并发 —— 一次调用只出几百 token，耗时 1~2 秒，频率极低
+     *   - 必须是单例：每个 ChatModel 实例内部都会建一套线程池（非守护线程），
+     *       每次请求 new 一个会持续泄漏线程
      * ⚠️ ChatModel 用**方法参数注入**而不是 {@code SpringContextUtil.getBean}：
      * 后者靠 ApplicationContextAware 写静态字段，Bean 创建顺序不保证，
      * 在本类初始化早期调用会拿到 null 并 NPE。参数注入由 Spring 解析依赖图，顺序天然正确。

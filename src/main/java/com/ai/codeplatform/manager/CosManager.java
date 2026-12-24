@@ -7,6 +7,10 @@ import com.ai.codeplatform.config.CosClientConfig;
 import com.ai.codeplatform.exception.BusinessException;
 import com.ai.codeplatform.exception.ErrorCode;
 import com.qcloud.cos.COSClient;
+import com.qcloud.cos.model.COSObjectSummary;
+import com.qcloud.cos.model.DeleteObjectsRequest;
+import com.qcloud.cos.model.ListObjectsRequest;
+import com.qcloud.cos.model.ObjectListing;
 import com.qcloud.cos.model.PutObjectRequest;
 import com.qcloud.cos.model.PutObjectResult;
 import jakarta.annotation.Resource;
@@ -16,6 +20,7 @@ import org.springframework.web.multipart.MultipartFile;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
@@ -67,8 +72,77 @@ public class CosManager {
     }
 
     /**
+     * 列出某前缀下的所有对象键。
+     *
+     * 用于定时清理：COS 的 list 单次最多 1000 条，由 marker 驱动分页，
+     * 必须循环到 isTruncated 为 false 才不会漏删。
+     *
+     * @param prefix 对象键前缀，例如 {@code "plan_photo/"}
+     * @return 全部对象键；查询失败时抛出，交由调用方决定是否保留现场
+     */
+    public List<String> listObjectKeys(String prefix) {
+        List<String> keys = new ArrayList<>();
+        String marker = null;
+        while (true) {
+            ListObjectsRequest request = new ListObjectsRequest()
+                    .withBucketName(cosClientConfig.getBucket())
+                    .withPrefix(prefix)
+                    .withMaxKeys(1000);
+            if (StrUtil.isNotBlank(marker)) {
+                request.setMarker(marker);
+            }
+            ObjectListing listing = cosClient.listObjects(request);
+            for (COSObjectSummary summary : listing.getObjectSummaries()) {
+                keys.add(summary.getKey());
+            }
+            if (!listing.isTruncated()) {
+                break;
+            }
+            marker = listing.getNextMarker();
+            if (StrUtil.isBlank(marker)) {
+                // 理论上 truncated 时必有 next marker；没有则说明服务端行为异常，停止避免死循环
+                break;
+            }
+        }
+        return keys;
+    }
+
+    /**
+     * 批量删除对象键。
+     *
+     * COS 单次批量删除上限 1000 条，调用方需自行分片。任何一条失败都会让整批抛错，
+     * 因此这里不吞异常，由调用方决定是否在下一轮重试。
+     *
+     * @param keys 待删除的对象键
+     */
+    public void deleteObjects(List<String> keys) {
+        if (keys == null || keys.isEmpty()) {
+            return;
+        }
+        DeleteObjectsRequest request = new DeleteObjectsRequest(cosClientConfig.getBucket())
+                .withKeys(keys.toArray(new String[0]));
+        cosClient.deleteObjects(request);
+    }
+
+    /**
+     * 把 COS 对象复制到新键（不改动源对象）。
+     *
+     * 用于把方案阶段的临时图片转存为长期留存：plan_photo/ 下的对象会被定时清理，
+     * 而生成阶段的附件留痕需要长期可用，因此复用 URL 前先复制一份到 chat_photo/。
+     *
+     * @param sourceKey      源对象键
+     * @param destinationKey 目标对象键
+     * @return 目标对象的访问 URL
+     */
+    public String copyObject(String sourceKey, String destinationKey) {
+        cosClient.copyObject(
+                cosClientConfig.getBucket(), sourceKey,
+                cosClientConfig.getBucket(), destinationKey);
+        return cosClientConfig.getHost() + "/" + destinationKey;
+    }
+
+    /**
      * 删除 COS 对象
-     * <p>
      * 异常在这里就收敛掉（记录日志 + 返回 false），不向上抛：
      * COS 的删除是幂等的，对象不存在也算成功，没必要让清理动作把业务主流程带崩。
      *
@@ -112,7 +186,7 @@ public class CosManager {
      *
      * @return 对象键；非本站 COS 地址返回 null
      */
-    private String toObjectKey(String url) {
+    public String toObjectKey(String url) {
         String host = cosClientConfig.getHost();
         if (StrUtil.isBlank(url) || StrUtil.isBlank(host) || !url.startsWith(host)) {
             log.warn("跳过非本站 COS 地址: {}", url);

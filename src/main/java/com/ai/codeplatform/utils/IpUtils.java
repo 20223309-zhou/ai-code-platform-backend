@@ -5,7 +5,6 @@ import jakarta.servlet.http.HttpServletRequest;
 
 /**
  * 客户端 IP 提取。
- * <p>
  * 从 {@code RateLimitAspect#getClientIP} 提取出来共用，避免"取真实 IP"这段
  * 涉及代理头的安全敏感逻辑在多个地方各写一份、逐渐走样。
  */

@@ -35,7 +35,6 @@ import java.util.stream.Collectors;
 
 /**
  * 签到与积分服务实现。
- * <p>
  * ⚠️ 这里所有余额变动都遵循同一条规则：**先锁行读准余额，再改，余额在内存里算**。
  * 绝不能「update 完再 select 出来记流水」—— 那种写法在本项目里必然记错：
  * 积分是读写分离 + 短事务，update 之后的 select 要么命中 MyBatis 一级缓存，
@@ -47,7 +46,6 @@ public class PointServiceImpl implements PointService {
 
     /**
      * 签到按北京时区算日期。
-     * <p>
      * 服务器若跑在 UTC，用 {@code LocalDate.now()} 会让早上 8 点前的签到
      * 算到前一天，用户会觉得"我明明签了还显示没签"。
      */

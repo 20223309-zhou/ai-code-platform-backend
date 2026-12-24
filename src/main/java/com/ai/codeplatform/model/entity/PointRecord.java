@@ -16,7 +16,6 @@ import java.time.LocalDateTime;
 
 /**
  * 积分流水。
- * <p>
  * 每次余额变动都要写一条，{@code balanceAfter} 是变动后的余额快照 ——
  * 用户对账、客服排查都靠它，不写的话只能靠累加所有历史记录反推。
  */

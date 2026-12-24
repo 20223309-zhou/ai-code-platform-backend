@@ -16,7 +16,6 @@ import java.time.LocalDateTime;
 
 /**
  * 公告 实体类。
- * <p>
  * 可见性由三个字段共同决定：status = 1、publishTime 已到、expireTime 未过。
  * 不要只看 status —— 定时发布和过期下线的公告 status 仍是 1。
  */

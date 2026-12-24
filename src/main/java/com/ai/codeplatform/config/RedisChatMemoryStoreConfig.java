@@ -11,14 +11,14 @@ import org.springframework.context.annotation.Configuration;
 
 /**
  * 对话记忆存储配置。
- * <p>
+ *
  * 真实存储在 Redis，外面包一层 {@link CompressingChatMemoryStore}：
- * <ul>
- *   <li><b>压缩</b>：历史里 {@code readFile} / {@code readDir} / {@code fetchWebPage} 的结果
- *       动辄上万字符，而每次 {@code add()} 都要把它们连同整个列表重新 SETEX 一遍。
- *       压缩后单次写回的 payload 从几百 KB 降到几十 KB，同时降低每轮模型请求的上下文成本。</li>
- *   <li><b>容错</b>：写失败只记 WARN，不再让"内容已流式输出完成"的请求以 500 收尾。</li>
- * </ul>
+ *
+ * - 压缩：历史里 {@code readFile} / {@code readDir} / {@code fetchWebPage} 的结果
+ *   动辄上万字符，而每次 {@code add()} 都要把它们连同整个列表重新 SETEX 一遍。
+ *   压缩后单次写回的 payload 从几百 KB 降到几十 KB，同时降低每轮模型请求的上下文成本。
+ * - 容错：写失败只记 WARN，不再让"内容已流式输出完成"的请求以 500 收尾。
+ *
  * 开关见 {@code app.memory.*}，出问题可立即把 {@code compress-read-results} 置 false 回退。
  */
 @Configuration

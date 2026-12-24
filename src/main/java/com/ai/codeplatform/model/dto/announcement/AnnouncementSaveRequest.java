@@ -10,7 +10,6 @@ import java.time.LocalDateTime;
 
 /**
  * 公告新增 / 编辑请求。
- * <p>
  * 新增与编辑共用一个接口：id 为空即新增。
  */
 @Data
