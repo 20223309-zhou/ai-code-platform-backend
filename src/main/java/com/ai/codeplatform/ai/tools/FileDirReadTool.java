@@ -124,4 +124,10 @@ public class FileDirReadTool extends BaseTool {
         }
         return String.format("\uD83D\uDCC2[工具调用] %s %s", getDisplayName(), relativeDirPath);
     }
+
+    @Override
+    public String generateToolSummary(JSONObject arguments) {
+        String path = arguments == null ? null : arguments.getStr("relativeDirPath");
+        return getDisplayName() + " " + (path == null || path.isBlank() ? "根目录" : path);
+    }
 }

@@ -123,4 +123,12 @@ public class SearchImageTool extends BaseTool{
     public String generateToolExecutedResult(JSONObject arguments) {
         return String.format("\uD83D\uDDBC\uFE0F[工具调用] %s", getDisplayName());
     }
+
+    @Override
+    public String generateToolSummary(JSONObject arguments) {
+        String keywords = arguments == null ? null : arguments.getStr("keywords");
+        return keywords == null || keywords.isBlank()
+                ? getDisplayName()
+                : getDisplayName() + "：" + keywords;
+    }
 }

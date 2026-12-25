@@ -86,8 +86,8 @@ public class JsonMessageStreamHandler {
         StringBuilder aiResponseStringBuilder = new StringBuilder();
         // 每个 Flux 流可能包含多条工具调用和 AI_RESPONSE 响应信息，统一收集之后批量入库
         List<ChatHistoryOriginal> originalChatHistoryList = new ArrayList<>();
-        // 用于跟踪已经见过的工具名，同一工具多次调用只显示一次选择消息
-        Set<String> seenToolNames = new HashSet<>();
+        // 按工具调用 id 去重：onPartialToolCall 每个 token 回调一次，同一调用只发一次「执行中」帧
+        Set<String> seenToolCallIds = new HashSet<>();
         // 服务端主动取消时 Facade 会先发一个中断哨兵，这里置位后按「中断」落库
         AtomicBoolean interrupted = new AtomicBoolean(false);
         // 模型侧失败时 Facade 会发一个错误帧（随后正常 complete），这里记下原因按「失败」落库。
@@ -103,7 +103,7 @@ public class JsonMessageStreamHandler {
                 .map(chunk -> {
                     // 解析每个 JSON 消息块
                     return handleJsonMessageChunk(chunk, chatHistoryStringBuilder, aiResponseStringBuilder,
-                            originalChatHistoryList, seenToolNames, interrupted, errorReason, displayBlocks);
+                            originalChatHistoryList, seenToolCallIds, interrupted, errorReason, displayBlocks);
                 })
                 .filter(StrUtil::isNotEmpty) // 过滤空字串
                 // 生成中按间隔把已生成文本落库，中断/刷新后能立刻看到断点内容
@@ -196,6 +196,70 @@ public class JsonMessageStreamHandler {
             }
         }
         blocks.add(new DisplayBlock(type, text));
+    }
+
+    /**
+     * 追加结构化工具块（不与相邻块合并：同一工具多次调用应各自成行）。
+     */
+    private void appendToolBlock(List<DisplayBlock> blocks, String summary, String toolName,
+                                 String status, String detail) {
+        blocks.add(new DisplayBlock(ChatHistoryDisplayCodec.BLOCK_TYPE_TOOL, summary, toolName, status, detail));
+    }
+
+    /**
+     * 构造推送给前端的 tool 帧（SSE 内层 JSON）。
+     */
+    private String buildToolFrame(String callId, String toolName, String status, String text, String detail) {
+        JSONObject frame = new JSONObject();
+        frame.set("type", "tool");
+        frame.set("id", callId);
+        frame.set("toolName", toolName);
+        frame.set("status", status);
+        frame.set("text", text);
+        if (StrUtil.isNotBlank(detail)) {
+            frame.set("detail", detail);
+        }
+        return frame.toString();
+    }
+
+    /**
+     * 工具执行中提示：此时 arguments 还在流式分片里，拿不到路径等参数，只能用显示名。
+     */
+    private String resolvePendingToolText(String toolName) {
+        if (toolName == null) {
+            return "正在调用工具…";
+        }
+        BaseTool tool = toolManager.getTool(toolName);
+        if (tool != null) {
+            return "正在" + tool.getDisplayName() + "…";
+        }
+        if ("activate_skill".equals(toolName)) {
+            return "正在激活 Skill…";
+        }
+        if ("read_skill_resource".equals(toolName)) {
+            return "正在读取 Skill 资源…";
+        }
+        log.warn("未找到对应的工具: {}", toolName);
+        return "正在调用工具…";
+    }
+
+    private JSONObject parseArguments(String arguments) {
+        if (StrUtil.isBlank(arguments)) {
+            return new JSONObject();
+        }
+        try {
+            return JSONUtil.parseObj(arguments);
+        } catch (Exception e) {
+            log.warn("解析工具参数失败: {}", e.toString());
+            return new JSONObject();
+        }
+    }
+
+    private String safeArg(JSONObject arguments, String key) {
+        if (arguments == null) {
+            return "";
+        }
+        return StrUtil.blankToDefault(arguments.getStr(key), "");
     }
 
     /**
@@ -310,7 +374,7 @@ public class JsonMessageStreamHandler {
                                           StringBuilder chatHistoryStringBuilder,
                                           StringBuilder aiResponseStringBuilder,
                                           List<ChatHistoryOriginal> originalChatHistoryList,
-                                          Set<String> seenToolNames,
+                                          Set<String> seenToolCallIds,
                                           AtomicBoolean interrupted,
                                           AtomicReference<String> errorReason,
                                           List<DisplayBlock> displayBlocks) {
@@ -330,52 +394,46 @@ public class JsonMessageStreamHandler {
             case TOOL_REQUEST -> {
                 ToolRequestMessage toolRequestMessage = JSONUtil.toBean(chunk, ToolRequestMessage.class);
                 String toolName = toolRequestMessage.getName();
-                // 同一工具多次调用只显示一次选择消息；与既有逻辑一致，
-                // 选择消息只实时推给前端，不写入展示正文与分段
-                if (toolName != null && !seenToolNames.contains(toolName)) {
-                    seenToolNames.add(toolName);
-                    BaseTool tool = toolManager.getTool(toolName);
-                    if (tool != null) {
-                        return tool.generateToolRequestResponse();
-                    }
-                    else if("activate_skill".equals(toolName)){
-                        return String.format("\n\n\uD83D\uDEE0\uFE0F[选择工具] %s\n\n", "激活Skill");
-                    }else if("read_skill_resource".equals(toolName)){
-                        return String.format("\n\n\uD83D\uDEE0\uFE0F[选择工具] %s\n\n", "使用Skill");
-                    }else {
-                        log.warn("未找到对应的工具: {}, 跳过处理", toolName);
-                        return String.format("\n\n⚠️[未知工具] %s\n\n", toolName);
-                    }
-                } else {
+                String callId = toolRequestMessage.getId();
+                // 同一调用 id 的流式分片只推一次「执行中」；不写入展示正文与 blocks
+                if (callId != null && !seenToolCallIds.add(callId)) {
                     return "";
                 }
+                return buildToolFrame(callId, toolName, BaseTool.STATUS_PENDING,
+                        resolvePendingToolText(toolName), null);
             }
             case TOOL_EXECUTED -> {
-                // 处理工具调用信息
+                // 处理工具调用信息（写入记忆回放用的工具调用记录）
                 processToolExecutionMessage(aiResponseStringBuilder, chunk, originalChatHistoryList);
                 ToolExecutedMessage toolExecutedMessage = JSONUtil.toBean(chunk, ToolExecutedMessage.class);
                 String toolName = toolExecutedMessage.getName();
-                JSONObject arguments = JSONUtil.parseObj(toolExecutedMessage.getArguments());
+                String callId = toolExecutedMessage.getId();
+                String resultText = toolExecutedMessage.getResult();
+                JSONObject arguments = parseArguments(toolExecutedMessage.getArguments());
                 BaseTool tool = toolManager.getTool(toolName);
-                String output;
-                if (tool != null){
-                    String result = tool.generateToolExecutedResult(arguments);
-                    output = String.format("\n\n%s\n\n", result);
-                }else if("activate_skill".equals(toolName)){
-                    output = String.format("\n\n\uD83D\uDCD6[工具调用] %s%s\n\n", "使用Skill：",arguments.get("skill_name"));
-                }else if("read_skill_resource".equals(toolName)){
-                    if (StrUtil.isNotBlank(arguments.get("relative_path").toString())){
-                        output = String.format("\n\n\uD83D\uDCBC[工具调用] %s%s/%s\n\n", "阅读Skill.md中：",arguments.get("skill_name"),arguments.get("relative_path"));
-                    } else {
-                        output = String.format("\n\n\uD83D\uDCBC[工具调用] %s%s\n\n", "调用Skill：",arguments.get("skill_name"));
-                    }
-                }else {
+                String summary;
+                String detail = null;
+                String status = BaseTool.STATUS_SUCCESS;
+                if (tool != null) {
+                    summary = tool.generateToolSummary(arguments);
+                    detail = tool.generateToolDetail(arguments);
+                    status = tool.generateToolStatus(resultText);
+                } else if ("activate_skill".equals(toolName)) {
+                    summary = "使用 Skill：" + safeArg(arguments, "skill_name");
+                } else if ("read_skill_resource".equals(toolName)) {
+                    String path = safeArg(arguments, "relative_path");
+                    summary = path.isBlank()
+                            ? "调用 Skill：" + safeArg(arguments, "skill_name")
+                            : "阅读 Skill 文档：" + safeArg(arguments, "skill_name") + "/" + path;
+                } else {
                     log.warn("未找到对应的工具: {}, 使用默认格式化", toolName);
-                    output = String.format("\n\n⚠️[工具执行结果] %s\n参数: %s\n", toolName, arguments);
+                    summary = "工具执行结果：" + toolName;
+                    detail = arguments == null ? null : "参数：" + arguments;
                 }
-                chatHistoryStringBuilder.append(output);
-                appendDisplayBlock(displayBlocks, ChatHistoryDisplayCodec.BLOCK_TYPE_CONTENT, output);
-                return output;
+                // 展示正文（纯文本、无 emoji）用于 text 字段、检查点比对与旧逻辑兜底
+                chatHistoryStringBuilder.append("\n\n").append(summary).append("\n\n");
+                appendToolBlock(displayBlocks, summary, toolName, status, detail);
+                return buildToolFrame(callId, toolName, status, summary, detail);
             }
             case INTERRUPTED -> {
                 // 中断哨兵：只置位，不返回任何内容（filter 会丢掉空串，前端看不到这一帧）

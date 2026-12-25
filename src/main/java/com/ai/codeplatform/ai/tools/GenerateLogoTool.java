@@ -396,4 +396,12 @@ public class GenerateLogoTool extends BaseTool {
         String brandName = arguments.getStr("brandName");
         return String.format("\n\n🎨[工具调用] %s: %s\n\n", getDisplayName(), brandName);
     }
+
+    @Override
+    public String generateToolSummary(JSONObject arguments) {
+        String brandName = arguments == null ? null : arguments.getStr("brandName");
+        return brandName == null || brandName.isBlank()
+                ? getDisplayName()
+                : getDisplayName() + "：" + brandName;
+    }
 }

@@ -716,6 +716,12 @@ public class WebFetchTool extends BaseTool {
         return String.format("\n\n🌐[工具调用] 获取网页内容 %s\n\n", url);
     }
 
+    @Override
+    public String generateToolSummary(JSONObject arguments) {
+        String url = arguments == null ? null : arguments.getStr("url");
+        return url == null || url.isBlank() ? getDisplayName() : getDisplayName() + " " + url;
+    }
+
     // ------------------------------------------------------------------ 内部类型
 
     private record FetchResponse(URI finalUri, byte[] body, Charset charset) {

@@ -31,13 +31,40 @@ public abstract class BaseTool {
      */
     public abstract String getDisplayName();
 
+    public static final String STATUS_SUCCESS = "success";
+    public static final String STATUS_FAIL = "fail";
+    public static final String STATUS_PENDING = "pending";
+
     /**
-     * 生成工具请求时的返回值（显示给用户）
+     * 生成工具请求时的返回值（显示给用户）。
+     * 结构化改造后前端改用 tool 块渲染，这里仅保留给旧调用方，不再带 emoji。
      *
      * @return 工具请求显示内容
      */
     public String generateToolRequestResponse() {
-        return String.format("\n\n🛠️[选择工具] %s\n\n", getDisplayName());
+        return String.format("\n\n[选择工具] %s\n\n", getDisplayName());
+    }
+
+    /**
+     * 工具调用的一句话摘要（不含 emoji），用于前端工具行主文案。
+     * 默认只返回显示名，子类可按参数补充路径 / 关键词等关键信息。
+     */
+    public String generateToolSummary(JSONObject arguments) {
+        return getDisplayName();
+    }
+
+    /**
+     * 工具调用的详细内容（可折叠展示，支持 Markdown）；默认无详情。
+     */
+    public String generateToolDetail(JSONObject arguments) {
+        return null;
+    }
+
+    /**
+     * 工具执行状态：success / fail；默认成功，子类可按工具结果文本判断。
+     */
+    public String generateToolStatus(String result) {
+        return STATUS_SUCCESS;
     }
 
     /**

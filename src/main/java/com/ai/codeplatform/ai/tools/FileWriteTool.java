@@ -79,4 +79,20 @@ public class FileWriteTool extends BaseTool {
                 ```
                 """, getDisplayName(), relativeFilePath, suffix, content);
     }
+
+    @Override
+    public String generateToolSummary(JSONObject arguments) {
+        String path = arguments == null ? null : arguments.getStr("relativeFilePath");
+        return path == null || path.isBlank() ? getDisplayName() : getDisplayName() + " " + path;
+    }
+
+    @Override
+    public String generateToolDetail(JSONObject arguments) {
+        if (arguments == null) return null;
+        String relativeFilePath = arguments.getStr("relativeFilePath");
+        String suffix = FileUtil.getSuffix(relativeFilePath);
+        String content = arguments.getStr("content");
+        if (content == null) return null;
+        return String.format("```%s\n%s\n```", suffix == null ? "" : suffix, content);
+    }
 }

@@ -35,4 +35,9 @@ public class ExitTool extends BaseTool {
     public String generateToolExecutedResult(JSONObject arguments) {
         return "\n\n[执行结束]\n\n";
     }
+
+    @Override
+    public String generateToolSummary(JSONObject arguments) {
+        return "执行结束";
+    }
 }

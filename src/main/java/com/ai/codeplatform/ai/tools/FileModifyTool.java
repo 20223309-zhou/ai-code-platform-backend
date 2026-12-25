@@ -93,4 +93,28 @@ public class FileModifyTool extends BaseTool {
                 """, getDisplayName(), relativeFilePath, oldContent, newContent);
 
     }
+
+    @Override
+    public String generateToolSummary(JSONObject arguments) {
+        String path = arguments == null ? null : arguments.getStr("relativeFilePath");
+        return path == null || path.isBlank() ? getDisplayName() : getDisplayName() + " " + path;
+    }
+
+    @Override
+    public String generateToolDetail(JSONObject arguments) {
+        if (arguments == null) return null;
+        String oldContent = arguments.getStr("oldContent");
+        String newContent = arguments.getStr("newContent");
+        return String.format("""
+                替换前：
+                ```
+                %s
+                ```
+                
+                替换后：
+                ```
+                %s
+                ```
+                """, oldContent == null ? "" : oldContent, newContent == null ? "" : newContent);
+    }
 }

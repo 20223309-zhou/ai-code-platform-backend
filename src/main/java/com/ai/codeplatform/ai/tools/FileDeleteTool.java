@@ -88,4 +88,10 @@ public class FileDeleteTool extends BaseTool {
         String relativeFilePath = arguments.getStr("relativeFilePath");
         return String.format("\uD83D\uDDD1\uFE0F[工具调用] %s %s", getDisplayName(), relativeFilePath);
     }
+
+    @Override
+    public String generateToolSummary(JSONObject arguments) {
+        String path = arguments == null ? null : arguments.getStr("relativeFilePath");
+        return path == null || path.isBlank() ? getDisplayName() : getDisplayName() + " " + path;
+    }
 }

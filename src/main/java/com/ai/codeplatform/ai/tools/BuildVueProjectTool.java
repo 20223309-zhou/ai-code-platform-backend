@@ -156,4 +156,19 @@ public class BuildVueProjectTool extends BaseTool {
 
                 """);
     }
+
+    @Override
+    public String generateToolSummary(JSONObject arguments) {
+        return getDisplayName();
+    }
+
+    @Override
+    public String generateToolDetail(JSONObject arguments) {
+        return "执行 npm install + npm run build 验证项目可构建";
+    }
+
+    @Override
+    public String generateToolStatus(String result) {
+        return result != null && result.contains("❌") ? STATUS_FAIL : STATUS_SUCCESS;
+    }
 }

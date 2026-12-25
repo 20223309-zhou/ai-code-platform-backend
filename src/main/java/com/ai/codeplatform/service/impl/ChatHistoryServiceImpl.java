@@ -252,7 +252,8 @@ public class ChatHistoryServiceImpl extends ServiceImpl<ChatHistoryMapper, ChatH
                 vo.setText(decoded.text());
                 if (decoded.blocks() != null) {
                     vo.setBlocks(decoded.blocks().stream()
-                            .map(block -> new ChatHistoryBlockVO(block.type(), block.text()))
+                            .map(block -> new ChatHistoryBlockVO(block.type(), block.text(),
+                                    block.toolName(), block.status(), block.detail()))
                             .toList());
                 }
                 vo.setAttachments(List.of());
