@@ -11,6 +11,7 @@ import com.ai.codeplatform.ai.model.plan.PlanListResult;
 import com.ai.codeplatform.annotation.AuthCheck;
 import com.ai.codeplatform.annotation.LogRecord;
 import com.ai.codeplatform.common.BaseResponse;
+import com.ai.codeplatform.common.BatchDeleteRequest;
 import com.ai.codeplatform.common.DeleteRequest;
 import com.ai.codeplatform.common.ResultUtils;
 import com.ai.codeplatform.constant.AppConstant;
@@ -25,6 +26,7 @@ import com.ai.codeplatform.model.entity.User;
 import com.ai.codeplatform.model.enums.ModelEnum;
 import com.ai.codeplatform.model.vo.AppPlanResultVO;
 import com.ai.codeplatform.model.vo.AppVO;
+import com.ai.codeplatform.model.vo.BatchDeleteResultVO;
 import com.ai.codeplatform.model.vo.PlanImageVO;
 import com.ai.codeplatform.rag.RagSwitchHolder;
 import com.ai.codeplatform.ratelimiter.annotation.RateLimit;
@@ -59,6 +61,7 @@ import reactor.core.publisher.Mono;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -820,6 +823,51 @@ public class AppController {
         // 异步清理应用占用的资源（本地目录、部署目录、COS 封面）
         Thread.ofVirtual().start(() -> cleanupAppResources(oldApp));
         return ResultUtils.success(result);
+    }
+
+    /**
+     * 管理员批量删除应用
+     * 逐条复用单条管理员删除逻辑：先查快照再逻辑删除，最后异步清理本地目录、部署目录与 COS 封面。
+     * 若存在不存在的应用则整单拒绝，避免静默跳过。
+     *
+     * @return 批量删除结果（总数 / 成功数 / 失败数 / 失败原因）
+     */
+    @CacheEvict(value = "good_app_page", allEntries = true)
+    @LogRecord(description = "管理员批量删除应用")
+    @PostMapping("/admin/delete/batch")
+    @AuthCheck(mustRole = UserConstant.ADMIN_ROLE)
+    public BaseResponse<BatchDeleteResultVO> batchDeleteAppsByAdmin(@RequestBody BatchDeleteRequest request) {
+        if (request == null) {
+            throw new BusinessException(ErrorCode.PARAMS_ERROR, "请求参数不能为空");
+        }
+        List<Long> ids = request.validIds(100);
+        List<App> apps = appService.listByIds(ids);
+        if (apps.size() != ids.size()) {
+            throw new BusinessException(ErrorCode.NOT_FOUND_ERROR, "部分应用不存在，已取消批量删除");
+        }
+        int success = 0;
+        List<String> errors = new ArrayList<>();
+        for (App app : apps) {
+            try {
+                if (appService.removeById(app.getId())) {
+                    success++;
+                    // 清理依赖删除前的快照（codeGenType / deployKey），与单条删除保持一致
+                    Thread.ofVirtual().start(() -> cleanupAppResources(app));
+                } else {
+                    errors.add(app.getId() + ": 删除失败");
+                }
+            } catch (Exception e) {
+                log.error("批量删除应用失败，appId: {}", app.getId(), e);
+                errors.add(app.getId() + ": " + StrUtil.maxLength(e.getMessage(), 160));
+            }
+        }
+        if (success == 0 && !errors.isEmpty()) {
+            throw new BusinessException(ErrorCode.OPERATION_ERROR, "批量删除失败：" + errors.get(0));
+        }
+        if (!errors.isEmpty()) {
+            log.warn("批量删除应用部分失败，成功 {} 条，失败 {} 条：{}", success, errors.size(), errors);
+        }
+        return ResultUtils.success(new BatchDeleteResultVO(ids.size(), success, errors.size(), errors));
     }
 
     /**
