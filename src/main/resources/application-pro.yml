@@ -134,6 +134,8 @@ frontend:
 
 # 会话历史回放预算（冷启动重建对话记忆时用）
 app:
+  model-config:
+    secret-key: ${MODEL_CONFIG_SECRET}
   chat-history:
     replay-max-tokens: ${CHAT_HISTORY_REPLAY_MAX_TOKENS:64000}
     scan-limit: ${CHAT_HISTORY_SCAN_LIMIT:400}
