@@ -77,6 +77,20 @@ public interface AppService extends IService<App> {
                                MultipartFile[] files, List<String> imageUrls);
 
     /**
+     * 聊天生成代码（按模型引用，支持平台模型与用户自定义模型配置）。
+     *
+     * @param appId     应用id
+     * @param message   消息
+     * @param modelRef  模型引用（平台模型 / 自定义配置）
+     * @param loginUser 登录用户
+     * @param files     本阶段新上传的文件（可为空）
+     * @param imageUrls 方案阶段已上传、需复用的图片 URL（可为空）
+     * @return 代码流
+     */
+    Flux<String> chatToGenCode(Long appId, String message, com.ai.codeplatform.ai.model.ModelRef modelRef,
+                               User loginUser, MultipartFile[] files, List<String> imageUrls);
+
+    /**
      * 部署应用
      * @param appId 应用id
      * @param loginUser 登录用户

@@ -9,6 +9,7 @@ import cn.hutool.core.util.StrUtil;
 import cn.hutool.json.JSONUtil;
 import com.ai.codeplatform.ai.AiCodeGenTypeRoutingService;
 import com.ai.codeplatform.ai.AiCodeGenTypeRoutingServiceFactory;
+import com.ai.codeplatform.ai.model.ModelRef;
 import com.ai.codeplatform.ai.model.message.StreamErrorMessage;
 import com.ai.codeplatform.constant.AppConstant;
 import org.springframework.transaction.support.TransactionSynchronization;
@@ -300,11 +301,18 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
     @Override
     public Flux<String> chatToGenCode(Long appId, String message, String modelName,User loginUser, MultipartFile[] files) {
         // 无复用图片的旧入口：直接委托给新方法
-        return chatToGenCode(appId, message, modelName, loginUser, files, null);
+        return chatToGenCode(appId, message, ModelRef.platform(modelName), loginUser, files, null);
     }
 
     @Override
     public Flux<String> chatToGenCode(Long appId, String message, String modelName, User loginUser,
+                                      MultipartFile[] files, List<String> imageUrls) {
+        // 兼容仅传平台模型名的旧调用方
+        return chatToGenCode(appId, message, ModelRef.platform(modelName), loginUser, files, imageUrls);
+    }
+
+    @Override
+    public Flux<String> chatToGenCode(Long appId, String message, ModelRef modelRef, User loginUser,
                                       MultipartFile[] files, List<String> imageUrls) {
         // 1. 参数校验
         if (appId == null || appId <= 0) {
@@ -487,7 +495,7 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
         cancelGenerationManager.register(appId);
         try {
             // 12. 调用 AI 生成代码（流式）
-            Flux<String> codeStream = aiCodeGeneratorFacade.generateAndSaveCodeStream(userMessage, codeGenTypeEnum, appId,modelName);
+            Flux<String> codeStream = aiCodeGeneratorFacade.generateAndSaveCodeStream(userMessage, codeGenTypeEnum, appId, modelRef);
             // 13. 收集 AI 响应内容并在完成后记录到对话历史
             return streamHandlerExecutor
                     .doExecute(codeStream, chatHistoryService, chatHistoryOriginalService, appId, loginUser, codeGenTypeEnum)

@@ -6,6 +6,7 @@ import cn.hutool.core.util.StrUtil;
 import cn.hutool.json.JSONUtil;
 import com.ai.codeplatform.ai.AiCodeGeneratorServiceFactory;
 import com.ai.codeplatform.ai.AppPlanService;
+import com.ai.codeplatform.ai.model.ModelRef;
 import com.ai.codeplatform.ai.model.plan.AppPlan;
 import com.ai.codeplatform.ai.model.plan.PlanListResult;
 import com.ai.codeplatform.annotation.AuthCheck;
@@ -23,6 +24,7 @@ import com.ai.codeplatform.manager.CancelGenerationManager;
 import com.ai.codeplatform.manager.CosManager;
 import com.ai.codeplatform.model.dto.app.*;
 import com.ai.codeplatform.model.entity.User;
+import com.ai.codeplatform.model.entity.UserModelConfig;
 import com.ai.codeplatform.model.enums.ModelEnum;
 import com.ai.codeplatform.model.vo.AppPlanResultVO;
 import com.ai.codeplatform.model.vo.AppVO;
@@ -109,6 +111,9 @@ public class AppController {
 
     @Resource
     private UserService userService;
+
+    @Resource
+    private UserModelConfigService userModelConfigService;
 
     @Resource
     private ProjectDownloadService projectDownloadService;
@@ -572,6 +577,7 @@ public class AppController {
     public Flux<ServerSentEvent<String>> chatToGenCode(@RequestParam Long appId,
                                                        @RequestParam String message,
                                                        @RequestParam(required = false) String modelName,
+                                                       @RequestParam(required = false) String modelRef,
                                                        @RequestParam(required = false) Boolean useRag,
                                                        @RequestParam(required = false) List<String> imageUrls,
                                                        @RequestPart(value = "files",required = false)
@@ -579,23 +585,18 @@ public class AppController {
                                                        HttpServletRequest request) {
         // 保存Rag使用状态
         RagSwitchHolder.set(useRag != null ? useRag : false);
-        // 参数校验：未指定模型时默认使用 DeepSeek（兼容未传 modelName 的调用方）
-        if (StrUtil.isBlank(modelName)) {
-            modelName = ModelEnum.DEEP_SEEK.getModelName();
-        }
-        if (ModelEnum.getEnumByModelName(modelName) == null) {
-            throw new BusinessException(ErrorCode.PARAMS_ERROR, "模型名称无效");
-        }
         if (appId == null || appId <= 0) {
             throw new BusinessException(ErrorCode.PARAMS_ERROR, "应用ID无效");
         }
         if (StrUtil.isBlank(message)) {
             throw new BusinessException(ErrorCode.PARAMS_ERROR, "用户消息不能为空");
         }
-        // 获取当前登录用户
+        // 获取当前登录用户（自定义模型需要校验归属）
         User loginUser = userService.getLoginUser(request);
+        // 解析模型引用：modelRef 优先（platform:<model> / custom:<configId>），未传时兼容旧 modelName 参数
+        ModelRef selectedModel = resolveModelRef(loginUser, modelRef, modelName);
         // 调用服务生成代码（流式）；imageUrls 为方案阶段已上传、需复用的图片
-        Flux<String> contentFlux = appService.chatToGenCode(appId, message, modelName, loginUser, files, imageUrls);
+        Flux<String> contentFlux = appService.chatToGenCode(appId, message, selectedModel, loginUser, files, imageUrls);
         // 转换为 ServerSentEvent 格式
         return contentFlux
                 .map(chunk -> {
@@ -613,6 +614,32 @@ public class AppController {
                                 .data("")
                                 .build()
                 ));
+    }
+
+    /**
+     * 解析本次生成使用的模型引用。
+     *
+     * - modelRef: {@code platform:<modelName>} 或 {@code custom:<configId>}（推荐，来源明确）；
+     * - 仅传 modelName（旧前端兼容）：按平台模型校验，缺省 DeepSeek；
+     * - 自定义配置必须属于当前登录用户，否则按「配置不存在」处理。
+     */
+    private ModelRef resolveModelRef(User loginUser, String modelRef, String modelName) {
+        if (StrUtil.isNotBlank(modelRef)) {
+            ModelRef parsed = ModelRef.parse(modelRef);
+            if (parsed.isCustom()) {
+                UserModelConfig config = userModelConfigService.getOwned(loginUser.getId(), parsed.configId());
+                return ModelRef.custom(config);
+            }
+            if (ModelEnum.getEnumByModelName(parsed.modelName()) == null) {
+                throw new BusinessException(ErrorCode.PARAMS_ERROR, "模型名称无效");
+            }
+            return parsed;
+        }
+        String effectiveModelName = StrUtil.isBlank(modelName) ? ModelEnum.DEEP_SEEK.getModelName() : modelName;
+        if (ModelEnum.getEnumByModelName(effectiveModelName) == null) {
+            throw new BusinessException(ErrorCode.PARAMS_ERROR, "模型名称无效");
+        }
+        return ModelRef.platform(effectiveModelName);
     }
 
     /**

@@ -7,6 +7,7 @@ import com.ai.codeplatform.ai.AiCodeGeneratorService;
 import com.ai.codeplatform.ai.AiUsageContext;
 import com.ai.codeplatform.ai.AiCodeGeneratorServiceFactory;
 import com.ai.codeplatform.ai.model.HtmlCodeResult;
+import com.ai.codeplatform.ai.model.ModelRef;
 import com.ai.codeplatform.ai.model.MultiFileCodeResult;
 import com.ai.codeplatform.ai.model.message.AiResponseMessage;
 import com.ai.codeplatform.ai.model.message.StreamErrorMessage;
@@ -22,6 +23,7 @@ import com.ai.codeplatform.exception.BusinessException;
 import com.ai.codeplatform.exception.ErrorCode;
 import com.ai.codeplatform.manager.CancelGenerationManager;
 import com.ai.codeplatform.model.enums.CodeGenTypeEnum;
+import com.ai.codeplatform.model.enums.ModelEnum;
 import dev.langchain4j.agent.tool.ToolExecutionRequest;
 import dev.langchain4j.data.message.TextContent;
 import dev.langchain4j.data.message.UserMessage;
@@ -65,10 +67,24 @@ public class AiCodeGeneratorFacade {
      * @param codeGenTypeEnum 生成类型
      * @param appId           应用 ID
      */
-    public Flux<String> generateAndSaveCodeStream(UserMessage userMessage, CodeGenTypeEnum codeGenTypeEnum, Long appId,String modelName) {
+    public Flux<String> generateAndSaveCodeStream(UserMessage userMessage, CodeGenTypeEnum codeGenTypeEnum, Long appId, String modelName) {
+        return generateAndSaveCodeStream(userMessage, codeGenTypeEnum, appId, ModelRef.platform(modelName));
+    }
+
+    /**
+     * 统一入口（按模型引用）：平台模型或用户自定义模型配置。
+     *
+     * @param modelRef 模型引用（平台模型 / 自定义配置）
+     */
+    public Flux<String> generateAndSaveCodeStream(UserMessage userMessage, CodeGenTypeEnum codeGenTypeEnum,
+                                                  Long appId, ModelRef modelRef) {
         if (codeGenTypeEnum == null) {
             throw new BusinessException(ErrorCode.SYSTEM_ERROR, "生成类型为空");
         }
+        ModelRef effectiveRef = modelRef == null
+                ? ModelRef.platform(ModelEnum.DEEP_SEEK.getModelName()) : modelRef;
+        // 落库 / 用量 / 操作日志只记录模型标识（varchar(64)），自定义模型带 custom: 前缀便于区分来源
+        String modelName = effectiveRef.displayName();
         // 告诉 RAG「当前是哪种技术栈」，检索时按 project_type 过滤。
         // 不这么做的话，知识库里其它框架的代码会被当作"风格参考"注入，
         // 最典型的后果是 React 项目检索到 Vue 代码后把 v-if / @click 写进 JSX。
@@ -76,8 +92,9 @@ public class AiCodeGeneratorFacade {
         // （CodeGenTypeEnum 的 value 是 html / multi_file / vue_project / react_project，
         //  统一取第一段，与 SplitExecutor 里解析目录名的规则保持一致）
         RagSwitchHolder.setProjectType(codeGenTypeEnum.getValue().split("_")[0]);
-        // 根据 appId 获取对应的 AI 服务实例
-        AiCodeGeneratorService aiCodeGeneratorService = aiCodeGeneratorServiceFactory.getAiCodeGeneratorService(appId, codeGenTypeEnum,modelName);
+        // 根据 appId + 模型引用获取对应的 AI 服务实例（自定义模型的缓存键含 configId 与版本）
+        AiCodeGeneratorService aiCodeGeneratorService = aiCodeGeneratorServiceFactory
+                .getAiCodeGeneratorService(appId, codeGenTypeEnum, effectiveRef);
         // 把图片注入记忆：langchain4j 对 @UserMessage UserMessage 参数会序列化为 toString() 导致图片丢失，
         // 因此图片改由记忆(ChatMemory)传入，文本仍通过 @UserMessage String 参数传入
         aiCodeGeneratorServiceFactory.addUserImagesToMemory(appId, userMessage);
