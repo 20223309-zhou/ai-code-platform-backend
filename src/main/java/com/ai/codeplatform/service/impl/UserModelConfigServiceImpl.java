@@ -18,6 +18,7 @@ import com.mybatisflex.core.query.QueryWrapper;
 import com.mybatisflex.spring.service.impl.ServiceImpl;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.shardingsphere.infra.hint.HintManager;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -28,6 +29,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 
 /**
  * 用户自定义模型配置 服务层实现。
@@ -63,6 +65,10 @@ public class UserModelConfigServiceImpl extends ServiceImpl<UserModelConfigMappe
 
     @Override
     public List<UserModelConfig> listByUserId(Long userId) {
+        return executeOnMaster(() -> listByUserIdInternal(userId));
+    }
+
+    private List<UserModelConfig> listByUserIdInternal(Long userId) {
         if (userId == null || userId <= 0) {
             return List.of();
         }
@@ -77,6 +83,10 @@ public class UserModelConfigServiceImpl extends ServiceImpl<UserModelConfigMappe
 
     @Override
     public UserModelConfig getOwned(Long userId, Long id) {
+        return executeOnMaster(() -> getOwnedInternal(userId, id));
+    }
+
+    private UserModelConfig getOwnedInternal(Long userId, Long id) {
         if (userId == null || id == null || id <= 0) {
             throw new BusinessException(ErrorCode.NOT_FOUND_ERROR, "模型配置不存在");
         }
@@ -95,11 +105,13 @@ public class UserModelConfigServiceImpl extends ServiceImpl<UserModelConfigMappe
         if (configId == null || configId <= 0) {
             throw new BusinessException(ErrorCode.PARAMS_ERROR, "模型配置 id 无效");
         }
-        UserModelConfig config = this.getById(configId);
-        if (config == null) {
-            throw new BusinessException(ErrorCode.NOT_FOUND_ERROR, "模型配置不存在或已删除");
-        }
-        return config;
+        return executeOnMaster(() -> {
+            UserModelConfig config = this.getById(configId);
+            if (config == null) {
+                throw new BusinessException(ErrorCode.NOT_FOUND_ERROR, "模型配置不存在或已删除");
+            }
+            return config;
+        });
     }
 
     @Override
@@ -139,6 +151,10 @@ public class UserModelConfigServiceImpl extends ServiceImpl<UserModelConfigMappe
     @Override
     @Transactional(rollbackFor = Exception.class)
     public ModelConfigVO createConfig(Long userId, ModelConfigAddRequest request) {
+        return executeOnMaster(() -> doCreateConfig(userId, request));
+    }
+
+    private ModelConfigVO doCreateConfig(Long userId, ModelConfigAddRequest request) {
         if (request == null) {
             throw new BusinessException(ErrorCode.PARAMS_ERROR, "请求参数不能为空");
         }
@@ -174,16 +190,21 @@ public class UserModelConfigServiceImpl extends ServiceImpl<UserModelConfigMappe
         if (shouldDefault) {
             clearOtherDefaults(userId, entity.getId());
         }
-        return toVO(this.getById(entity.getId()));
+        // 直接用已写入的实体构造返回，不再事务内回查（事务内未提交，从库读不到）
+        return toVO(entity);
     }
 
     @Override
     @Transactional(rollbackFor = Exception.class)
     public ModelConfigVO updateConfig(Long userId, ModelConfigUpdateRequest request) {
+        return executeOnMaster(() -> doUpdateConfig(userId, request));
+    }
+
+    private ModelConfigVO doUpdateConfig(Long userId, ModelConfigUpdateRequest request) {
         if (request == null || request.getId() == null) {
             throw new BusinessException(ErrorCode.PARAMS_ERROR, "配置 id 不能为空");
         }
-        UserModelConfig existing = getOwned(userId, request.getId());
+        UserModelConfig existing = getOwnedInternal(userId, request.getId());
         boolean connectionChanged = false;
 
         if (request.getName() != null) {
@@ -229,33 +250,38 @@ public class UserModelConfigServiceImpl extends ServiceImpl<UserModelConfigMappe
         if (makeDefault) {
             clearOtherDefaults(userId, existing.getId());
         }
-        return toVO(this.getById(existing.getId()));
+        return toVO(existing);
     }
 
     @Override
     @Transactional(rollbackFor = Exception.class)
     public void deleteConfig(Long userId, Long id) {
-        UserModelConfig config = getOwned(userId, id);
-        this.removeById(config.getId());
-        if (Integer.valueOf(1).equals(config.getIsDefault())) {
-            UserModelConfig next = listByUserId(userId).stream().findFirst().orElse(null);
-            if (next != null) {
-                next.setIsDefault(1);
-                next.setUpdateTime(LocalDateTime.now());
-                this.updateById(next);
+        executeOnMaster(() -> {
+            UserModelConfig config = getOwnedInternal(userId, id);
+            this.removeById(config.getId());
+            if (Integer.valueOf(1).equals(config.getIsDefault())) {
+                UserModelConfig next = listByUserIdInternal(userId).stream().findFirst().orElse(null);
+                if (next != null) {
+                    next.setIsDefault(1);
+                    next.setUpdateTime(LocalDateTime.now());
+                    this.updateById(next);
+                }
             }
-        }
+            return null;
+        });
     }
 
     @Override
     @Transactional(rollbackFor = Exception.class)
     public ModelConfigVO setDefault(Long userId, Long id) {
-        UserModelConfig config = getOwned(userId, id);
-        config.setIsDefault(1);
-        config.setUpdateTime(LocalDateTime.now());
-        this.updateById(config);
-        clearOtherDefaults(userId, config.getId());
-        return toVO(this.getById(config.getId()));
+        return executeOnMaster(() -> {
+            UserModelConfig config = getOwnedInternal(userId, id);
+            config.setIsDefault(1);
+            config.setUpdateTime(LocalDateTime.now());
+            this.updateById(config);
+            clearOtherDefaults(userId, config.getId());
+            return toVO(config);
+        });
     }
 
     @Override
@@ -265,21 +291,42 @@ public class UserModelConfigServiceImpl extends ServiceImpl<UserModelConfigMappe
             return;
         }
         try {
-            UserModelConfig config = this.getById(configId);
-            if (config == null) {
-                return;
-            }
-            config.setStatus(ok ? STATUS_ACTIVE : STATUS_INVALID);
-            config.setLastCheckAt(LocalDateTime.now());
-            config.setLastLatencyMs(latencyMs);
-            config.setLastError(ok ? null : StrUtil.maxLength(StrUtil.blankToDefault(errorMessage, "连通性测试失败"), MAX_ERROR_LENGTH));
-            if (capabilities != null && !capabilities.isEmpty()) {
-                config.setCapabilitiesJson(JSONUtil.toJsonStr(capabilities));
-            }
-            config.setUpdateTime(LocalDateTime.now());
-            this.updateById(config);
+            executeOnMaster(() -> {
+                UserModelConfig config = this.getById(configId);
+                if (config == null) {
+                    return null;
+                }
+                config.setStatus(ok ? STATUS_ACTIVE : STATUS_INVALID);
+                config.setLastCheckAt(LocalDateTime.now());
+                config.setLastLatencyMs(latencyMs);
+                config.setLastError(ok ? null : StrUtil.maxLength(StrUtil.blankToDefault(errorMessage, "连通性测试失败"), MAX_ERROR_LENGTH));
+                if (capabilities != null && !capabilities.isEmpty()) {
+                    config.setCapabilitiesJson(JSONUtil.toJsonStr(capabilities));
+                }
+                config.setUpdateTime(LocalDateTime.now());
+                this.updateById(config);
+                return null;
+            });
         } catch (Exception e) {
             log.warn("记录模型连通性测试结果失败（不影响测试返回），configId: {}, 原因: {}", configId, e.toString());
+        }
+    }
+
+    /**
+     * 强制本次线程内的 SQL 走主库。
+     *
+     * 为什么必须：分片配置里读走从库、写走主库。本服务的创建 / 更新 / 设默认 / 测试回写
+     * 都在「写后立刻读」或事务内操作，事务内新写入的行主库尚未提交，若读请求被路由到从库
+     * 会查不到（曾导致 createConfig 中 getById 返回 null 抛 NPE 500）；即使不在事务里，
+     * 从库延迟也会读到旧数据（例如刚设默认后列表仍显示旧默认）。
+     */
+    private <T> T executeOnMaster(Supplier<T> action) {
+        HintManager hintManager = HintManager.getInstance();
+        try {
+            hintManager.setWriteRouteOnly();
+            return action.get();
+        } finally {
+            hintManager.close();
         }
     }
 
