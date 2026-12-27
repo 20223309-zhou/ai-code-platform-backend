@@ -204,7 +204,7 @@ public class ModelProbeServiceImpl implements ModelProbeService {
             capabilities = probeStreamingCapabilities(target);
             result.setCapabilities(capabilities);
         }
-        if (request.getConfigId() != null) {
+        if (request.getConfigId() != null && targetsSavedConfig(userId, request, target)) {
             userModelConfigService.recordProbeResult(request.getConfigId(),
                     Boolean.TRUE.equals(result.getOk()),
                     result.getLatencyMs() == null ? null : Math.toIntExact(result.getLatencyMs()),
@@ -212,6 +212,24 @@ public class ModelProbeServiceImpl implements ModelProbeService {
                     capabilities);
         }
         return result;
+    }
+
+    /**
+     * 只有测试目标与库中已保存配置完全一致时才回写探测结果：
+     * 弹窗里改了 baseUrl / 模型名 / Key 但还没保存时，测的是「草稿」，
+     * 不能把结果记到旧配置头上（否则状态与能力标签会张冠李戴）。
+     */
+    private boolean targetsSavedConfig(Long userId, ModelProbeRequest request, ProbeTarget target) {
+        UserModelConfig saved = userModelConfigService.getOwned(userId, request.getConfigId());
+        if (!target.baseUrl().equals(saved.getBaseUrl())
+                || !target.modelName().equals(saved.getModelName())) {
+            return false;
+        }
+        if (StrUtil.isNotBlank(request.getApiKey())
+                && !request.getApiKey().trim().equals(userModelConfigService.decryptApiKey(saved))) {
+            return false;
+        }
+        return true;
     }
 
     private ModelConnectivityVO doChatPing(ProbeTarget target) {

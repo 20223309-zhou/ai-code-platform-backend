@@ -126,7 +126,7 @@ public class UserModelConfigController {
      * 拉取上游可用模型列表（后端代理，含 SSRF 校验，每用户限流）。
      */
     @AuthCheck(mustRole = UserConstant.DEFAULT_ROLE)
-    @RateLimit(key = "model_probe", limitType = RateLimitType.USER, rate = 6, rateInterval = 60,
+    @RateLimit(key = "model_remote_list", limitType = RateLimitType.USER, rate = 6, rateInterval = 60,
             message = "模型列表拉取过于频繁，请稍后再试")
     @PostMapping("/remote/list")
     public BaseResponse<RemoteModelListVO> fetchRemoteModels(@RequestBody ModelProbeRequest body,
@@ -139,7 +139,7 @@ public class UserModelConfigController {
      * 测试模型连通性（可选深度能力探测；配置了 configId 时回写测试结果）。
      */
     @AuthCheck(mustRole = UserConstant.DEFAULT_ROLE)
-    @RateLimit(key = "model_probe", limitType = RateLimitType.USER, rate = 10, rateInterval = 60,
+    @RateLimit(key = "model_test", limitType = RateLimitType.USER, rate = 10, rateInterval = 60,
             message = "模型连通性测试过于频繁，请稍后再试")
     @PostMapping("/test")
     public BaseResponse<ModelConnectivityVO> testConnectivity(@RequestBody ModelProbeRequest body,
