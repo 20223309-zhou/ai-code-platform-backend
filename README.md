@@ -36,6 +36,11 @@
   <img src="https://img.shields.io/badge/Windows-x64-0078D6?logo=windows&logoColor=white" alt="Windows" />
 </p>
 
+<p align="center">
+  <img src="https://img.shields.io/github/last-commit/20223309-zhou/ai-code-platform-backend?color=6DB33F" alt="Last commit" />
+  <img src="https://img.shields.io/github/stars/20223309-zhou/ai-code-platform-backend?style=flat&color=FFB300" alt="GitHub stars" />
+</p>
+
 ---
 
 > 本仓库是**单体版**，一个进程跑完整业务。微服务拆分版（Spring Cloud Alibaba + Gateway + OpenFeign + Nacos + RabbitMQ）见
@@ -63,6 +68,31 @@
     </td>
   </tr>
 </table>
+
+---
+## 目录
+
+- [核心能力](#核心能力)
+  - [AI 与生成](#ai-与生成)
+  - [用户自定义模型](#用户自定义模型)
+  - [RAG 知识库](#rag-知识库)
+  - [Function Calling](#function-calling)
+  - [平台能力](#平台能力)
+- [技术栈](#技术栈)
+- [项目结构](#项目结构)
+- [生成链路概览](#生成链路概览)
+- [快速开始](#快速开始)
+  - [环境要求](#环境要求)
+  - [1. 初始化数据库](#1-初始化数据库)
+  - [2. 启动后端](#2-启动后端)
+  - [3. 启动前端](#3-启动前端)
+  - [必改配置](#必改配置)
+  - [常见问题排查](#常见问题排查)
+  - [构建](#构建)
+- [部署](#部署)
+- [桌面端](#桌面端)
+- [主要接口模块](#主要接口模块)
+- [License](#license)
 
 ---
 
@@ -102,6 +132,18 @@
 - **方案预选**：需求存在设计分歧时，先生成多套设计方案供选择，需求明确则直接进入生成；方案由独立的轻量模型产出，与代码生成主模型解耦，失败或超时自动降级，不阻断主流程
 - **方案阶段也识图**：方案预选同样支持参考图与文档；换方案时按 `appId` 继承首条消息的附件，避免"按上传图片配色"变成悬空要求；方案阶段的临时图片落在 `plan_photo/`，由定时任务按对象年龄（默认 2 小时）清理
 - **会话记忆**：基于 Redis 的多轮上下文，历史回放按 token 预算裁剪，压缩后仍保留关键约束；回放时用「会话历史 + 附件表」还原多模态消息
+- **深度思考按轮次分段**：SSE 的 `thinking` / `ai_response` / `tool` 帧按真实到达顺序合并为有序 `blocks`，每段思考紧邻它触发的正文或工具动作，前端默认收起、可单段展开或一键展开全部；正文与分段结构以 `@@ICODE_BLOCKS@@` JSON 信封写入 `chat_history.message`（没有思考时仍存纯文本，兼容存量数据），**不写入 `chat_history_original`**，不污染模型记忆回放与 token 预算
+- **检查点与失败处理**：生成中每 1.5 秒把已生成内容写回同一条 AI 记录（带 `⏳ 生成中…` 后缀），刷新后可看到断点并继续轮询快照；模型侧限流 / 超时 / 上游 5xx 等异常被脱敏后转成一条 `error` 帧并**正常结束流**，已生成内容与失败原因一并落库；用户停止或网络断开按中断落库并回填对话记忆
+- **换方案重置上下文**：换方案时清理该应用的 `chat_history`、除首条 user 外的 `chat_history_original`、Redis 会话记忆与 AI Service 缓存，但**保留首条 user 锚点**，首轮附件继承链不断；`app.initPrompt` 与已部署版本不受影响
+
+### 用户自定义模型
+
+- 用户可在 `/user/models` 维护自己的 OpenAI 兼容模型配置：名称、Base URL、API Key、模型名，以及 `temperature / topP / maxTokens / timeoutSeconds / sendThinking / returnThinking / thinkingFieldName / reasoningEffort / parallelToolCalls / strictTools / accumulateToolCallId / customHeaders / customQueryParams` 等白名单选项（未知键直接拒绝）；每用户最多 10 条、名称唯一
+- API Key 以 **AES-256-GCM** 加密存库，主密钥取 `app.model-config.secret-key` 或环境变量 `MODEL_CONFIG_SECRET`（都未配置时会在本地生成随机密钥写入 `tmp/.model_config_secret` 并告警，仅限单机开发）；接口只返回脱敏串（如 `sk-****abcd`），编辑时留空即不修改 Key
+- **拉取模型列表**：后端代理 `GET {baseUrl}/models`，上游不支持或返回 404 时返回 `fallback=true`，前端降级为手动填写模型名
+- **连通性测试与能力探测**：最小对话请求验证连通性并记录延迟 / 状态；可选深度探测发一条流式 + 带 tools 的请求，检测 `streaming / toolCalling / thinking / thinkingField / usage` 并回写配置
+- **SSRF 防护**：默认只允许 `https`（本地开发可用 `app.model-config.allow-http=true` 放行 http），解析 DNS 后拒绝回环、私网、链路本地与云元数据地址，不跟随重定向，限制响应体大小与超时
+- 生成接口 `/app/chat/gen/code` 支持 `modelRef`：`platform:<modelName>` 或 `custom:<configId>`（不传时继续兼容 `modelName`）；自定义配置必须归属当前用户。模型实例按 `configId + 模型 + 配置版本` 缓存，改动或删除配置自动失效；路由、方案预选、向量嵌入等平台能力模型始终走平台配置，不跟随用户模型
 
 ### RAG 知识库
 
@@ -112,11 +154,17 @@
 
 ### Function Calling
 
-| 工具 | 作用 |
+| 工具名 | 作用 |
 | --- | --- |
-| `FileReadTool` / `FileWriteTool` / `FileModifyTool` | AI 直接读写、局部修改代码文件，避免全量重新生成 |
-| `WebFetchTool` | 主动访问外部网站，参考其设计风格与布局 |
-| `activate_skill` | 按需加载设计规范与最佳实践（Skills 技能系统） |
+| `readFile` / `writeFile` / `modifyFile` / `deleteFile` / `readDir` | 读写、局部修改、删除代码文件与浏览目录，避免全量重新生成 |
+| `buildVueProject` | 工程模式下执行 `npm install` + `npm run build` 校验可构建，失败日志回传模型自修复 |
+| `fetchWebPage` | 抓取外部网页正文，参考其设计风格与布局 |
+| `searchImage` | 按关键词搜索参考图片 |
+| `generateLogoSvg` | 为站点生成专属 SVG Logo |
+| `activate_skill` / `read_skill_resource` | 按需加载并阅读内置 Skills 的设计规范与最佳实践 |
+| `exit` | 结束生成（HTML / 多文件模式） |
+
+工具调用以结构化的 `tool` 帧 / `tool` 块返回（`toolName`、`status`、摘要与可折叠 `detail`），前端按工具类型渲染线性 SVG 图标而非 emoji；详情默认折叠，超长详情在推送与落库前截断到 4000 字符。历史数据里的旧纯文本（含 emoji）仍可正常展示。
 
 ### 平台能力
 
@@ -127,8 +175,11 @@
 - **数据级联**：删除应用或用户时级联清理对话历史、附件记录与 COS 对象（封面、聊天图片、用户头像）；
   数据库删除在事务内完成，文件与 COS 清理放在事务提交后，避免不可回滚的操作污染事务
 - **主题系统**：4 套主题（石墨专业 / 终端青 / 温润中性 / 瑞士排版），CSS 变量数据驱动，圆角、阴影、过渡随主题一起变
+- **对话页工作区**：桌面端支持「对话 / 分栏 / 预览」切换、拖拽调宽（双击复位）与全屏预览（`Esc` 退出），窄屏自动切为「对话 | 预览」Tab；生成期间保留上一版预览并叠加遮罩与阶段进度条（理解需求 → 分析项目 → 编写代码 → 构建校验），旧版仍可查看
+- **可视化编辑**：预览页可开启编辑模式，悬浮高亮、点击选中元素，把元素信息带入对话指令让 AI 只改这一处
+- **自定义模型配置页**：`/user/models` 管理自定义模型，首页与对话页的模型下拉合并展示「平台模型 / 我的模型」
 - VIP 等级与使用额度控制
-- 管理后台：用户、应用、对话、公告、日志管理与数据统计可视化
+- 管理后台：用户、应用、对话、公告、日志管理与数据统计可视化；用户与应用支持勾选批量删除（逐条复用级联清理并返回失败明细）
 - 输入安全护轨：Prompt 注入检测与过滤
 
 ---
@@ -148,10 +199,12 @@
 
 | 用途 | 模型 |
 | --- | --- |
-| 代码生成 / 工具调用 | DeepSeek `deepseek-v4.1-flash`（可切 `grok-4.7` / `gpt-6.1-sol`） |
+| 代码生成 / 工具调用 | DeepSeek `deepseek-v4.1-flash`（可切 `grok-4.7` / `gpt-6.2-sol`） |
 | 路由分类 / 意图识别 | Qwen `qwen-flash`（100 token 枚举值） |
-| 方案预选 | Qwen `qwen-flash`（2000 token，输出结构化 JSON） |
+| 方案预选 | DeepSeek `deepseek-v4.1-flash`（经 bblabu 网关，2000 token，输出结构化 JSON，与主模型解耦） |
 | 向量嵌入 | BAAI `bge-small-zh-v1.5` |
+
+> 平台模型走 OpenAI 兼容协议：DeepSeek 可用独立的 `deepseek-base-url`，ChatGPT / Grok 与方案预选共用 `bblabu-base-url` 网关。用户自定义模型（见上文）在生成时用 `modelRef` 选择，不改变上述平台分工。
 
 ---
 
@@ -160,7 +213,7 @@
 ```text
 ai-code-platform-backend/
 ├─ src/main/java/com/ai/codeplatform/
-│  ├─ ai/           # AI Service、模型适配、方案生成
+│  ├─ ai/           # AI Service、模型适配、方案生成、模型引用与动态实例（ModelRef / ModelInstanceResolver）、Tools、Skills
 │  ├─ annotation/   # 自定义注解
 │  ├─ aop/          # 切面（鉴权、日志）
 │  ├─ common/       # 统一返回与公共类
@@ -172,20 +225,42 @@ ai-code-platform-backend/
 │  ├─ generator/    # 代码生成器
 │  ├─ manager/      # COS、生成任务取消、应用资源清理等
 │  ├─ mapper/       # 数据访问层
-│  ├─ model/        # DTO / Entity / VO
+│  ├─ model/        # DTO / Entity / VO（含自定义模型的请求 DTO 与探测 VO）
 │  ├─ rag/          # 分割器（Vue / React / HTML / JS）、文档加载、检索器
 │  ├─ ratelimiter/  # 限流
-│  ├─ service/      # 业务服务
+│  ├─ service/      # 业务服务（含自定义模型配置、连通性探测、对话历史与附件服务）
 │  ├─ task/         # 定时任务（方案临时图片清理等）
-│  └─ utils/        # 工具类
+│  └─ utils/        # 工具类（模型密钥加解密、出站 URL SSRF 校验、展示分段编解码等）
 ├─ src/main/resources/
 │  ├─ application.yml / application-dev.yml / application-pro.yml
 │  ├─ sharding-dev.yml / sharding-pro.yml   # 主从读写分离规则
 │  ├─ prompt/       # HTML / 多文件 / Vue / React / 方案 / 路由系统提示词
 │  └─ skills/       # 平台内置 AI Skills
-├─ sql/             # 全量建表 + 按日期命名的增量脚本
+├─ sql/             # 全量建表（核心 9 张表）+ 按日期命名的增量脚本（邮箱、公告、积分、token 用量、附件、自定义模型配置）
 └─ tmp/             # 生成代码、构建输出、部署产物
 ```
+
+---
+
+## 生成链路概览
+
+```mermaid
+flowchart TD
+    A["首页 / 对话页输入需求<br/>参考图、文档、模型选择"] --> B["POST /app/chat/plan<br/>方案预选（可选，失败自动降级）"]
+    B --> C["POST /app/add<br/>创建应用 · 扣减额度 · 路由生成类型"]
+    C --> D["POST /app/chat/gen/code<br/>multipart + modelRef"]
+    D --> E["AiCodeGeneratorFacade<br/>TokenStream → Flux&lt;String&gt;"]
+    E --> F["SSE 双层 JSON<br/>thinking / ai_response / tool / error"]
+    F --> G["JsonMessageStreamHandler<br/>分段 blocks · 1.5s 检查点 · 落库"]
+    E <--> H["Tools<br/>读写/修改/删除文件 · 构建 · 抓取 · Skills"]
+    H --> I["tmp/code_output/{type}_{appId}"]
+    G --> J["chat_history<br/>@@ICODE_BLOCKS@@ 信封"]
+    I --> K["预览 iframe<br/>/static/{type}_{appId}/"]
+    K --> L["POST /app/deploy<br/>/dist/{deployKey}/ + RAG 入库"]
+    L --> M["Qdrant + bge-small-zh-v1.5"]
+```
+
+一句话概括：**方案预选 → 创建应用 → 流式生成（工具循环 + 检查点）→ 预览 → 部署 / RAG 入库**。前端全程用 `fetch + ReadableStream` 解析 SSE（不是 EventSource），任务取消走后端 `CancelGenerationManager` 双通道。
 
 ---
 
@@ -206,18 +281,18 @@ ai-code-platform-backend/
 CREATE DATABASE ai_code_platform DEFAULT CHARACTER SET utf8mb4;
 ```
 
-新库执行 `sql/create_table.sql`（含公告与积分表）后，再补一条 `sql/2026-12-23_add_app_attachment.sql`；
-已有库按日期顺序执行 `sql/` 下的全部增量脚本：
+新库先执行 `sql/create_table.sql`（核心 9 张表：`app`、`chat_history`、`chat_history_original`、`sys_operation_log`、`user`、`announcement`、`userPointAccount`、`userSignIn`、`pointRecord`），再按日期顺序执行 `sql/` 下的全部增量脚本（新库与已有库都走这一步，重复执行时建表语句带 `IF NOT EXISTS`，加列语句遇到 Duplicate column 忽略即可）：
 
 ```text
-sql/2026-10-10_add_user_email.sql
-sql/2026-10-29_add_announcement.sql
-sql/2026-10-29_add_point_system.sql
-sql/2026-11-22_add_token_usage.sql
-sql/2026-12-23_add_app_attachment.sql
+sql/2026-10-10_add_user_email.sql            # user 表 email / emailVerified
+sql/2026-10-29_add_announcement.sql          # announcement
+sql/2026-10-29_add_point_system.sql          # userPointAccount / userSignIn / pointRecord
+sql/2026-11-22_add_token_usage.sql           # sys_operation_log 增加 token 用量字段
+sql/2026-12-23_add_app_attachment.sql        # app_attachment（附件功能前置表）
+sql/2026-12-27_add_user_model_config.sql     # user_model_config（用户自定义模型配置前置表）
 ```
 
-其中 `2026-12-23_add_app_attachment.sql` 是附件功能的前置表，缺失会直接导致上传附件失败。
+其中 `2026-12-23_add_app_attachment.sql` 缺失会直接导致上传附件失败，`2026-12-27_add_user_model_config.sql` 缺失会让自定义模型接口报错。**DDL 只在主库执行**，主从环境下从库会自行同步。
 
 ### 2. 启动后端
 
@@ -243,16 +318,41 @@ npm run dev
 
 数据源走 ShardingSphere 驱动，`application-dev.yml` 里只有规则文件路径，真实连接在 `sharding-*.yml`：
 
-| 配置项 | 位置 |
-| --- | --- |
-| MySQL 主库 / 从库连接 | `src/main/resources/sharding-dev.yml`（`master` / `slave`） |
-| Redis 连接 | `src/main/resources/application-dev.yml` |
-| 大模型地址、模型名、API Key | `application-dev.yml` 的 `langchain4j` 段 |
-| 邮箱授权码（注册验证码） | `application-dev.yml` 的 `spring.mail` |
-| COS 对象存储 | `application-dev.yml` |
-| 应用部署域名 | `application-dev.yml`（对应 `code.deploy-path`） |
+| 配置项 | 位置 | 示例 / 说明 |
+| --- | --- | --- |
+| MySQL 主库 / 从库连接 | `src/main/resources/sharding-dev.yml`（`master` / `slave`） | `jdbc:mysql://127.0.0.1:3308/ai_code_platform?...`，从库 3309；单机调试两段指向同一实例即可 |
+| Redis 连接 | `src/main/resources/application-dev.yml` | `host: localhost`、`port: 6379`，有密码时补 `password` |
+| 大模型地址、模型名、API Key | `application-dev.yml` 的 `langchain4j` 段 | 如 `deepseek-base-url: https://api.deepseek.com`；ChatGPT / Grok 与方案预选共用 `bblabu-base-url` |
+| 邮箱授权码（注册验证码） | `application-dev.yml` 的 `spring.mail` | SMTP 主机、端口、账号与**授权码**（不是登录密码） |
+| COS 对象存储 | `application-dev.yml` 的 `cos.client` 段 | `host / secretId / secretKey / region / bucket` |
+| 应用部署域名 | `application-dev.yml` / `application-pro.yml` 的 `code.deploy-path` | 如 `https://your-domain.com/dist`，与 nginx 的 `/dist/` 托管目录对应 |
+| 前端地址与 OAuth 回调 | `application-dev.yml` / `application-pro.yml` 的 `frontend` 段 | 本地 `http://localhost:5173`；生产为线上域名与 GitHub OAuth 回调地址 |
 
-> dev 档位里是明文密钥，只用于本地。生产用 `application-pro.yml`，敏感项全部走环境变量（`SPRING_MYSQL_*`、`SPRING_REDIS_*`、`MAIL_*` 等）。
+> dev 档位里是明文密钥，只用于本地，**不要提交到公开仓库**。生产用 `application-pro.yml`，敏感项全部走环境变量。
+
+生产档位部署前至少检查这些环境变量（完整列表见 `application-pro.yml` 与 `sharding-pro.yml`）：
+
+| 分组 | 环境变量 |
+| --- | --- |
+| MySQL 主从 / Redis | `SPRING_MYSQL_URL`、`SPRING_MYSQL_PORT`、`SPRING_MYSQL_PASSWORD`；`SPRING_REDIS_URL`、`SPRING_REDIS_PORT`、`SPRING_REDIS_PASSWORD`（主从连接在 `sharding-pro.yml`） |
+| 邮件 | `MAIL_HOST`、`MAIL_PORT`、`MAIL_USERNAME`、`MAIL_PASSWORD`、`MAIL_FROM`（另有验证码有效期、发送限流等可选变量） |
+| 平台模型 | `BBLABU_BASE_URL`；`AI_BASE_URL / AI_API_KEY / AI_MODEL_NAME`；`GROK_API_KEY / GROK_MODEL_NAME`；`CHATGPT_API_KEY / CHATGPT_MODEL_NAME`；`ROUTING_AI_*`；`PLAN_AI_*`；`DASHSCOPE_API_KEY`；`PEXELS_API_KEY` |
+| 用户模型密钥 | **`MODEL_CONFIG_SECRET`（必填，无默认值，未设置会导致启动失败）** |
+| COS 对象存储 | `COS_HOST`、`COS_SECRET_ID`、`COS_SECRET_KEY`、`COS_REGION`、`COS_BUCKET` |
+| 向量库 / 前端 / OAuth | `QDRANT_URL`、`QDRANT_PORT`；`FRONTEND_HOME_PAGE_URL`、`FRONTEND_AUTH_URL`；`GITHUB_CLIENT_ID`、`GITHUB_CLIENT_SECRET` |
+
+> `MODEL_CONFIG_SECRET` 用于加解密用户保存的 API Key：同一环境的所有实例必须一致，上线后不要随意更换——更换后存量密文无法解密，用户需要重新填写 Key。
+
+### 常见问题排查
+
+- **依赖下载失败 / 编译异常**：Maven 依赖需要联网解析，不要加 `-o` 离线参数；`mvn -DskipTests compile` 无输出即成功。
+- **JDK 版本不匹配**：项目要求 JDK 21（虚拟线程、`Thread.ofVirtual()`）。本机装了多个 JDK 时显式设置 `JAVA_HOME` 再执行 Maven。
+- **启动报 `Could not resolve placeholder 'MODEL_CONFIG_SECRET'`**：prod 档位该占位符没有默认值，启动前配置环境变量；本地用 dev 档会自动生成临时密钥并告警。
+- **新增配置报 `系统错误` / 写后查不到刚插入的数据**：数据源走 ShardingSphere 读写分离，事务内「写后立刻读」可能被路由到从库。涉及写后读的服务需用 `HintManager.setWriteRouteOnly()` 强制走主库，或避免写后回查。
+- **执行 SQL 报 `Duplicate column name`**：说明该增量脚本已执行过，忽略即可；**DDL 只在主库执行**。
+- **自定义模型提示 SSRF 被拦截**：默认只允许 `https`，并拒绝回环、私网、链路本地与云元数据地址；本地调试内网模型服务可临时设置 `app.model-config.allow-http=true`，生产不要开启。
+- **生成时没有深度思考内容**：`returnThinking(true)` 只负责解析上游响应的 `reasoning_content` 字段，并不会开启推理。上游不返回该字段，或字段名不同（`reasoning` / `thinking`），前端就不会有思考分段；可临时打开 `log-responses` 查看原始响应，或在自定义模型里配置 `thinkingFieldName` / `reasoningEffort`。
+- **预览页刷新后资源被下载（如 `logo.svg`）**：检查响应 `Content-Type`；`StaticResourceController` 已按扩展名推导 MIME，若由 nginx 托管需确认 `mime.types` 包含 `svg` 为 `image/svg+xml`。
 
 ### 构建
 
@@ -263,6 +363,17 @@ mvn clean package -DskipTests
 # 前端
 npm run build
 ```
+
+---
+
+## 部署
+
+生产部署（数据库主从初始化、环境变量清单、systemd 启动、nginx 静态托管与 `/api` 反向代理、上线检查）见 **[DEPLOY.md](DEPLOY.md)**。要点：
+
+- 后端以 `--spring.profiles.active=pro` 启动，敏感配置全部来自环境变量（`MODEL_CONFIG_SECRET` 必填）
+- nginx 托管前端 `dist`、把 `/api` 代理到后端 `8082`、把 `/dist/` 指向后端部署产物目录
+- 修改 nginx 配置后先用 `nginx -t` 校验再重载，避免语法错误导致循环重启
+- **备份必须异地**：不要把备份和数据库放在同一台机器上
 
 ---
 
@@ -283,13 +394,16 @@ npm run build
 
 | 控制器 | 职责 |
 | --- | --- |
-| `UserController` | 注册、登录（图形验证码 / GitHub OAuth）、个人信息、VIP 等级与额度 |
-| `AppController` | 应用创建、AI 对话生成（含 `useRag` 与附件上传）、取消生成、下载、部署、模板复用、方案预选（`/chat/plan`，支持 `appId` 继承附件）与换方案（`/chat/restart/{appId}`） |
-| `ChatHistoryController` | 对话历史查询（返回剥离附件全文的 `ChatHistoryVO`）、单个附件详情 `GET /attachment/{id}/content` |
+| `UserController` | 注册、登录（图形验证码 / GitHub OAuth）、个人信息、VIP 等级与额度；管理端用户批量删除（`/user/delete/batch`） |
+| `AppController` | 应用创建、AI 对话生成（`useRag`、附件上传、`modelRef`）、取消生成、下载、部署、模板复用、方案预选（`/chat/plan`，支持 `appId` 继承附件）与换方案（`/chat/restart/{appId}`）、管理员应用批量删除（`/app/admin/delete/batch`） |
+| `UserModelConfigController` | 用户自定义模型：配置列表 / 新增 / 更新 / 删除 / 设为默认（`/user/model/config/*`）、代理拉取模型列表（`/user/model/remote/list`）、连通性测试与能力探测（`/user/model/test`）；API Key 只回脱敏串 |
+| `ChatHistoryController` | 对话历史查询（返回剥离附件全文、还原分段与工具块的 `ChatHistoryVO`）与单个附件详情 `GET /attachment/{id}/content` |
 | `AnnouncementController` | 用户端可见公告（免登录）、管理端公告增删改查与发布 |
 | `PointController` | 积分账户、每日签到、商城商品、兑换生成额度、积分流水 |
 | `StatisticsController` | 创作趋势、成功率、活跃用户等统计数据 |
 | `SysOperationLogController` | 操作日志（管理端） |
+| `StaticResourceController` | 预览产物静态资源托管（`/static/{codeGenType}_{appId}/`），按扩展名推导 MIME、支持 ETag / Last-Modified 协商缓存与 `/assets/` 长缓存 |
+| `HealthController` | 健康检查 |
 
 ---
 
