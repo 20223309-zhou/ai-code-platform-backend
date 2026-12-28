@@ -35,7 +35,10 @@ import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
 
 /**
  * 对话历史 服务层实现。
@@ -183,8 +186,23 @@ public class ChatHistoryServiceImpl extends ServiceImpl<ChatHistoryMapper, ChatH
         queryRequest.setAppId(appId);
         queryRequest.setLastCreateTime(lastCreateTime);
         QueryWrapper queryWrapper = this.getQueryWrapper(queryRequest);
-        // 查询数据
-        return this.page(Page.of(1, pageSize), queryWrapper);
+        // 游标分页不需要 COUNT(*)：旧实现 page(Page.of(1, pageSize)) 每次都会跑一遍
+        // COUNT(*)（chat_history 是 longtext 表，行多时很慢），而 totalRow 只被前端用来判断
+        // 「是否还有更早的历史」。这里多取 1 条判断 hasMore，完全省掉 count 查询。
+        queryWrapper.limit(pageSize + 1);
+        List<ChatHistory> rows = this.list(queryWrapper);
+        boolean hasMore = rows.size() > pageSize;
+        List<ChatHistory> records = hasMore
+                ? new ArrayList<>(rows.subList(0, pageSize))
+                : rows;
+        Page<ChatHistory> page = new Page<>();
+        page.setPageNumber(1);
+        page.setPageSize(pageSize);
+        page.setRecords(records);
+        // 保持前端既有约定：totalRow > records.length 表示还有下一页
+        page.setTotalRow(hasMore ? (long) pageSize + 1 : records.size());
+        page.setTotalPage(hasMore ? 2 : 1);
+        return page;
     }
 
     /**
@@ -217,6 +235,21 @@ public class ChatHistoryServiceImpl extends ServiceImpl<ChatHistoryMapper, ChatH
             return List.of();
         }
         List<ChatHistoryVO> voList = new ArrayList<>(histories.size());
+        // 一次取回本页所有 user 消息的附件，避免逐条查 app_attachment（N+1）
+        List<Long> userHistoryIds = histories.stream()
+                .filter(h -> ChatHistoryMessageTypeEnum.USER.getValue().equals(h.getMessageType()) && h.getId() != null)
+                .map(ChatHistory::getId)
+                .toList();
+        Map<Long, List<AppAttachment>> attachmentsByHistoryId = new HashMap<>();
+        if (!userHistoryIds.isEmpty()) {
+            for (AppAttachment attachment : appAttachmentService.listByChatHistoryIds(userHistoryIds)) {
+                if (attachment.getChatHistoryId() != null) {
+                    attachmentsByHistoryId
+                            .computeIfAbsent(attachment.getChatHistoryId(), k -> new ArrayList<>())
+                            .add(attachment);
+                }
+            }
+        }
         for (ChatHistory history : histories) {
             ChatHistoryVO vo = new ChatHistoryVO();
             vo.setId(history.getId());
@@ -232,7 +265,7 @@ public class ChatHistoryServiceImpl extends ServiceImpl<ChatHistoryMapper, ChatH
                 String raw = history.getMessage();
                 UserMessageParts parts = parseUserMessageParts(raw);
                 vo.setText(parts.userText);
-                List<AppAttachment> attachments = appAttachmentService.listByChatHistoryId(history.getId());
+                List<AppAttachment> attachments = attachmentsByHistoryId.getOrDefault(history.getId(), List.of());
                 List<AttachmentVO> attachmentVOs = new ArrayList<>(attachments.size());
                 for (AppAttachment a : attachments) {
                     AttachmentVO av = new AttachmentVO();
@@ -253,7 +286,7 @@ public class ChatHistoryServiceImpl extends ServiceImpl<ChatHistoryMapper, ChatH
                 if (decoded.blocks() != null) {
                     vo.setBlocks(decoded.blocks().stream()
                             .map(block -> new ChatHistoryBlockVO(block.type(), block.text(),
-                                    block.toolName(), block.status(), block.detail()))
+                                    block.toolName(), block.status(), truncateToolDetail(block.detail())))
                             .toList());
                 }
                 vo.setAttachments(List.of());
@@ -261,6 +294,19 @@ public class ChatHistoryServiceImpl extends ServiceImpl<ChatHistoryMapper, ChatH
             voList.add(vo);
         }
         return voList;
+    }
+
+    /** 单条工具详情返回给前端时的最大字符数（与落库截断保持一致） */
+    private static final int MAX_TOOL_DETAIL_CHARS = 4000;
+
+    /**
+     * 兼容历史已落库的超大工具详情：返回前同样截断，避免一条 AI 消息几百 KB 把历史接口拖慢。
+     */
+    private String truncateToolDetail(String detail) {
+        if (detail == null || detail.length() <= MAX_TOOL_DETAIL_CHARS) {
+            return detail;
+        }
+        return detail.substring(0, MAX_TOOL_DETAIL_CHARS) + "\n\n…（内容过长，已截断）";
     }
 
     /**

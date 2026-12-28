@@ -45,6 +45,19 @@ public class AppAttachmentServiceImpl extends ServiceImpl<AppAttachmentMapper, A
     }
 
     @Override
+    public List<AppAttachment> listByChatHistoryIds(Collection<Long> chatHistoryIds) {
+        if (CollUtil.isEmpty(chatHistoryIds)) {
+            return List.of();
+        }
+        QueryWrapper queryWrapper = QueryWrapper.create()
+                .in(AppAttachment::getChatHistoryId, chatHistoryIds)
+                .orderBy(AppAttachment::getCreateTime, true)
+                .orderBy(AppAttachment::getId, true);
+        List<AppAttachment> list = this.list(queryWrapper);
+        return CollUtil.isEmpty(list) ? List.of() : list;
+    }
+
+    @Override
     public List<AppAttachment> listByChatHistoryOriginalId(Long chatHistoryOriginalId) {
         if (chatHistoryOriginalId == null || chatHistoryOriginalId <= 0) {
             return List.of();

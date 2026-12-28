@@ -29,6 +29,14 @@ public interface AppAttachmentService extends IService<AppAttachment> {
     List<AppAttachment> listByChatHistoryId(Long chatHistoryId);
 
     /**
+     * 批量按 chat_history 行 id 查附件（历史消息列表一次取回全部附件，避免逐条查询 N+1）。
+     *
+     * @param chatHistoryIds chat_history 行 id 集合
+     * @return 附件列表（扁平），无匹配时返回空列表
+     */
+    List<AppAttachment> listByChatHistoryIds(java.util.Collection<Long> chatHistoryIds);
+
+    /**
      * 按 chat_history_original 行 id 查附件（记忆回放还原用）。
      *
      * @param chatHistoryOriginalId chat_history_original 行 id

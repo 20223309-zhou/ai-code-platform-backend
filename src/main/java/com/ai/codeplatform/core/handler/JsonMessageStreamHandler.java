@@ -44,6 +44,9 @@ public class JsonMessageStreamHandler {
      */
     private static final long CHECKPOINT_INTERVAL_MS = 1500;
 
+    /** 单条工具详情（写入/修改文件全文等）落库与展示的最大字符数 */
+    private static final int MAX_TOOL_DETAIL_CHARS = 4000;
+
     /**
      * 检查点内容的临时尾巴：让人一眼看出这条回复还没写完。
      * 正常结束时会被最终内容整行覆盖，中断时会被中断标记替换。
@@ -204,6 +207,18 @@ public class JsonMessageStreamHandler {
     private void appendToolBlock(List<DisplayBlock> blocks, String summary, String toolName,
                                  String status, String detail) {
         blocks.add(new DisplayBlock(ChatHistoryDisplayCodec.BLOCK_TYPE_TOOL, summary, toolName, status, detail));
+    }
+
+    /**
+     * 工具详情（如 writeFile 的完整文件内容、modifyFile 的替换前后全文）会随展示信封落库，
+     * 并在每次拉历史时整包返回给前端。一整轮生成写十几个文件就是几百 KB 一条消息，
+     * 历史接口会被撑到秒级。这里把详情截断到上限，只保留可读的开头部分。
+     */
+    private String truncateToolDetail(String detail) {
+        if (detail == null || detail.length() <= MAX_TOOL_DETAIL_CHARS) {
+            return detail;
+        }
+        return detail.substring(0, MAX_TOOL_DETAIL_CHARS) + "\n\n…（内容过长，已截断）";
     }
 
     /**
@@ -432,6 +447,7 @@ public class JsonMessageStreamHandler {
                 }
                 // 展示正文（纯文本、无 emoji）用于 text 字段、检查点比对与旧逻辑兜底
                 chatHistoryStringBuilder.append("\n\n").append(summary).append("\n\n");
+                detail = truncateToolDetail(detail);
                 appendToolBlock(displayBlocks, summary, toolName, status, detail);
                 return buildToolFrame(callId, toolName, status, summary, detail);
             }

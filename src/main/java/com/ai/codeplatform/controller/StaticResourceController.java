@@ -4,6 +4,7 @@ import com.ai.codeplatform.constant.AppConstant;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
+import org.springframework.http.CacheControl;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -13,10 +14,12 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.context.request.ServletWebRequest;
 import org.springframework.web.servlet.HandlerMapping;
 
 import java.io.File;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 
 @RestController
 @RequestMapping("/static")
@@ -55,14 +58,42 @@ public class StaticResourceController {
             if (!file.exists()) {
                 return ResponseEntity.notFound().build();
             }
-            // 返回文件资源
+            // 返回文件资源（带缓存头 + ETag/Last-Modified 协商缓存）
             Resource resource = new FileSystemResource(file);
+            long lastModified = file.lastModified();
+            String etag = "\"" + file.length() + "-" + lastModified + "\"";
+            CacheControl cacheControl = resolveCacheControl(resourcePath);
+            ServletWebRequest webRequest = new ServletWebRequest(request);
+            if (webRequest.checkNotModified(etag, lastModified)) {
+                return ResponseEntity.status(HttpStatus.NOT_MODIFIED)
+                        .cacheControl(cacheControl)
+                        .build();
+            }
             return ResponseEntity.ok()
                     .contentType(resolveMediaType(resource))
+                    .cacheControl(cacheControl)
+                    .eTag(etag)
+                    .lastModified(lastModified)
                     .body(resource);
         } catch (Exception e) {
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
         }
+    }
+
+    /**
+     * 预览资源缓存策略：
+     * - Vite 构建产物 /assets/ 带内容哈希，可长期强缓存（immutable），刷新预览时不再重新下载；
+     * - index.html 每次协商缓存（no-cache + ETag/Last-Modified），重新构建后能立刻拿到新入口；
+     * - 其余图片 / 字体等短缓存 1 小时。
+     */
+    private CacheControl resolveCacheControl(String resourcePath) {
+        if (resourcePath.startsWith("/assets/") || resourcePath.startsWith("/dist/assets/")) {
+            return CacheControl.maxAge(Duration.ofDays(365)).cachePublic().immutable();
+        }
+        if (resourcePath.endsWith(".html")) {
+            return CacheControl.noCache();
+        }
+        return CacheControl.maxAge(Duration.ofHours(1)).cachePublic();
     }
 
     /**
