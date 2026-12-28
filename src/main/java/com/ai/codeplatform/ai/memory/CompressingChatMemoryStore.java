@@ -47,8 +47,9 @@ import java.util.regex.Pattern;
  *
  * 容错边界
  *
- * - 写失败只记 WARN：内容此刻已经流式发给用户了，副本没落盘不该让整个请求以 500 结束；
- *   真正的真相源是 MySQL，下次冷启动会重新回放。
+ * - 写失败先幂等重试一次，仍失败才记 ERROR：内容此刻已经流式发给用户了，副本没落盘
+ *   不该让整个请求以 500 结束；但静默吞掉会让内存与 Redis 分叉、tool_calls 与 tool
+ *   结果脱节，所以必须留下可观测告警，真正的真相源仍是 MySQL，下次冷启动会重新回放。
  * - 读失败照常抛出：{@code add()} 的实现是「先读全量、再追加、再全量写回」，
  *   读失败若被吞成空列表，紧接着那次写就会把历史全覆盖掉。宁可这次请求失败。
  */
@@ -99,9 +100,17 @@ public class CompressingChatMemoryStore implements ChatMemoryStore {
         try {
             delegate.updateMessages(memoryId, toSave);
         } catch (Exception e) {
-            // 内容已经流式交付给用户，副本落盘失败只降级为告警（下次冷启动会从 DB 重建）
-            log.warn("对话记忆写入失败（已忽略，不影响本次响应），memoryId={}，条数={}",
-                    memoryId, toSave.size(), e);
+            // Redis 读超时可能是「服务端已执行但响应超时」，重试是幂等的（同一 memoryId 全量覆盖），
+            // 且能避免一次偶发抖动让内存与 Redis 分叉，进而造成 tool_calls / tool 结果脱节。
+            try {
+                delegate.updateMessages(memoryId, toSave);
+                log.warn("对话记忆写入重试成功，memoryId={}，条数={}，首次异常: {}",
+                        memoryId, toSave.size(), e.toString());
+            } catch (Exception retry) {
+                // 内容已经流式交付给用户，副本落盘失败只降级为告警（下次冷启动会从 DB 重建）
+                log.error("对话记忆写入失败（重试后仍失败，已忽略，不影响本次响应），memoryId={}，条数={}",
+                        memoryId, toSave.size(), retry);
+            }
         }
     }
 

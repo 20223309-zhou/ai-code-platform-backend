@@ -27,6 +27,7 @@ import com.ai.codeplatform.model.enums.ModelEnum;
 import dev.langchain4j.agent.tool.ToolExecutionRequest;
 import dev.langchain4j.data.message.TextContent;
 import dev.langchain4j.data.message.UserMessage;
+import dev.langchain4j.exception.HttpException;
 import dev.langchain4j.model.chat.response.*;
 import dev.langchain4j.model.output.TokenUsage;
 import dev.langchain4j.service.TokenStream;
@@ -42,6 +43,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
@@ -50,6 +52,10 @@ import java.util.stream.Collectors;
 @Service
 @Slf4j
 public class AiCodeGeneratorFacade {
+
+    /** 上游错误响应体写日志前的密钥掩码，避免中转回显 API Key / Authorization */
+    private static final Pattern SECRET_IN_LOG = Pattern.compile(
+            "(?i)(sk-[A-Za-z0-9_-]{6,}|Bearer\\s+[A-Za-z0-9._-]+|(?:\"?(?:api[_-]?key|authorization|secret|token)\"?\\s*[:=]\\s*\"?)[A-Za-z0-9._-]+)");
 
     @Resource
     private AiCodeGeneratorServiceFactory aiCodeGeneratorServiceFactory;
@@ -178,8 +184,55 @@ public class AiCodeGeneratorFacade {
         cancelGenerationManager.remove(appId);
         String reason = describeModelError(error);
         log.error("模型调用失败，appId: {}, 原因: {}", appId, reason, error);
+        logModelErrorDetail(appId, error);
         sink.next(JSONUtil.toJsonStr(new StreamErrorMessage("MODEL_ERROR", reason)));
         sink.complete();
+    }
+
+    /**
+     * 单独打印一条可读的失败详情：HTTP 状态码 + 上游响应体（脱敏、截断）。
+     * 通用文案 {@link #describeModelError(Throwable)} 故意不拼上游原文，排查时必须看这条日志。
+     */
+    private void logModelErrorDetail(Long appId, Throwable error) {
+        try {
+            Integer status = extractHttpStatus(error);
+            Throwable root = error;
+            int depth = 0;
+            while (root != null && root.getCause() != null && root.getCause() != root && depth++ < 8) {
+                root = root.getCause();
+            }
+            String body = error.getMessage();
+            if (StrUtil.isBlank(body) && root != null) {
+                body = root.getMessage();
+            }
+            log.warn("模型调用失败详情，appId: {}, httpStatus: {}, 异常: {}, 上游返回: {}",
+                    appId, status, error.getClass().getSimpleName(), sanitizeForLog(body));
+        } catch (Exception e) {
+            // 诊断日志本身不能影响失败处理
+        }
+    }
+
+    /**
+     * 从异常链里提取 HTTP 状态码。LangChain4j 把 4xx 映射成细分异常后，
+     * 原始 HttpException（带 statusCode 与响应体）仍保留在 cause 链里。
+     */
+    private static Integer extractHttpStatus(Throwable error) {
+        Throwable current = error;
+        int depth = 0;
+        while (current != null && depth++ < 8) {
+            if (current instanceof HttpException httpException) {
+                return httpException.statusCode();
+            }
+            current = current.getCause();
+        }
+        return null;
+    }
+
+    private static String sanitizeForLog(String text) {
+        if (StrUtil.isBlank(text)) {
+            return "";
+        }
+        return StrUtil.maxLength(SECRET_IN_LOG.matcher(text).replaceAll("[REDACTED]"), 2000);
     }
 
     /**
@@ -193,7 +246,7 @@ public class AiCodeGeneratorFacade {
             return "模型服务暂时不可用，请稍后重试";
         }
         String raw = error.getMessage() == null ? "" : error.getMessage().toLowerCase();
-        if (raw.contains("rate limit") || raw.contains("429") || raw.contains("too many")) {
+        if (raw.contains("rate limit") || raw.contains("429") || raw.contains("too many requests")) {
             return "模型服务限流，请稍后重试";
         }
         if (raw.contains("timeout") || raw.contains("timed out") || raw.contains("read timed")) {
@@ -204,6 +257,19 @@ public class AiCodeGeneratorFacade {
         }
         if (raw.contains("insufficient") || raw.contains("quota") || raw.contains("balance")) {
             return "模型额度不足，请联系管理员";
+        }
+        if (raw.contains("context length") || raw.contains("maximum context")
+                || raw.contains("context_length_exceeded") || raw.contains("too many tokens")) {
+            return "对话上下文超出模型长度限制，请精简历史或换个方案后重试";
+        }
+        if (raw.contains("model not found") || raw.contains("model_not_found")
+                || raw.contains("does not exist") || raw.contains("invalid model")
+                || raw.contains("unknown model")) {
+            return "模型不存在或不可用，请检查模型配置";
+        }
+        Integer status = extractHttpStatus(error);
+        if (status != null && status == 400) {
+            return "模型请求被拒绝（HTTP 400），请检查模型名称、参数或上下文长度";
         }
         String simple = error.getClass().getSimpleName();
         return "模型服务暂时不可用（" + simple + "），请稍后重试";

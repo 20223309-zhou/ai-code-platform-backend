@@ -3,7 +3,7 @@ package com.ai.codeplatform.service;
 import com.mybatisflex.core.service.IService;
 import com.ai.codeplatform.model.entity.AppAttachment;
 import com.ai.codeplatform.model.entity.ChatHistoryOriginal;
-import dev.langchain4j.memory.chat.MessageWindowChatMemory;
+import dev.langchain4j.memory.ChatMemory;
 
 import java.util.List;
 
@@ -64,7 +64,7 @@ public interface ChatHistoryOriginalService extends IService<ChatHistoryOriginal
      * @param chatMemory
      * @return 实际加载的记录数
      */
-    int loadOriginalChatHistoryToMemory(Long appId, MessageWindowChatMemory chatMemory);
+    int loadOriginalChatHistoryToMemory(Long appId, ChatMemory chatMemory);
 
     /**
      * 将 APP 的对话历史加载到缓存中。
@@ -74,7 +74,7 @@ public interface ChatHistoryOriginalService extends IService<ChatHistoryOriginal
      * @param maxCount 扫描窗口上限（记录条数），会与配置的 scanLimit 取较小值
      * @return 实际加载的记录数
      */
-    int loadOriginalChatHistoryToMemory(Long appId, MessageWindowChatMemory chatMemory, int maxCount);
+    int loadOriginalChatHistoryToMemory(Long appId, ChatMemory chatMemory, int maxCount);
 }
 
 

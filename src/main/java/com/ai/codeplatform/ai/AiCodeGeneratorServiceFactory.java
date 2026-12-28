@@ -2,6 +2,7 @@ package com.ai.codeplatform.ai;
 
 import cn.hutool.core.util.StrUtil;
 import com.ai.codeplatform.ai.guardrail.PromptSafetyInputGuardrail;
+import com.ai.codeplatform.ai.memory.SynchronizedChatMemory;
 import com.ai.codeplatform.ai.model.ModelInstanceResolver;
 import com.ai.codeplatform.ai.model.ModelRef;
 import com.ai.codeplatform.ai.tools.*;
@@ -18,6 +19,7 @@ import dev.langchain4j.data.message.Content;
 import dev.langchain4j.data.message.ImageContent;
 import dev.langchain4j.data.message.ToolExecutionResultMessage;
 import dev.langchain4j.data.message.UserMessage;
+import dev.langchain4j.memory.ChatMemory;
 import dev.langchain4j.memory.chat.MessageWindowChatMemory;
 import dev.langchain4j.model.chat.ChatModel;
 import dev.langchain4j.model.chat.StreamingChatModel;
@@ -91,7 +93,7 @@ public class AiCodeGeneratorServiceFactory {
      * 使用 Caffeine 有界缓存，避免此前 {@code ConcurrentHashMap} 永不清理导致的内存泄漏；
      * 记忆本体持久化在 Redis(chatMemoryStore)，实例被淘汰后可按需重新加载。
      */
-    private final Cache<Long, MessageWindowChatMemory> memoryCache = Caffeine.newBuilder()
+    private final Cache<Long, ChatMemory> memoryCache = Caffeine.newBuilder()
             .maximumSize(1000)
             .expireAfterAccess(Duration.ofMinutes(30))
             .removalListener((key, value, cause) -> log.debug("对话记忆被移除，appId: {}, 原因: {}", key, cause))
@@ -150,7 +152,7 @@ public class AiCodeGeneratorServiceFactory {
         if (appId == null) {
             return;
         }
-        MessageWindowChatMemory chatMemory = memoryCache.getIfPresent(appId);
+        ChatMemory chatMemory = memoryCache.getIfPresent(appId);
         if (chatMemory == null) {
             return;
         }        List<Content> images = userMessage.contents().stream()
@@ -170,7 +172,7 @@ public class AiCodeGeneratorServiceFactory {
         if (appId == null || StrUtil.isBlank(text)) {
             return;
         }
-        MessageWindowChatMemory chatMemory = memoryCache.getIfPresent(appId);
+        ChatMemory chatMemory = memoryCache.getIfPresent(appId);
         if (chatMemory == null) {
             // 记忆还没被加载（例如服务刚重启），下次请求会从数据库回放，不需要在这里兜底
             return;
@@ -187,7 +189,7 @@ public class AiCodeGeneratorServiceFactory {
      */
     private AiCodeGeneratorService createAiCodeGeneratorService(long appId, CodeGenTypeEnum codeGenType, ModelRef modelRef) {
         // 对话记忆按 appId 共享（与类型/模型无关），保证切换模型后上下文不丢
-        MessageWindowChatMemory chatMemory = getOrCreateChatMemory(appId);
+        ChatMemory chatMemory = getOrCreateChatMemory(appId);
         // 按所选模型解析流式 / 非流式模型（平台模型走 prototype bean，自定义模型走 ModelInstanceResolver）
         StreamingChatModel streamingChatModel = resolveStreamingChatModel(modelRef);
         ChatModel chatModel = resolveChatModel(modelRef);
@@ -245,14 +247,16 @@ public class AiCodeGeneratorServiceFactory {
      * 使用 Caffeine 的 {@code get(key, mappingFunction)}，保证并发下同一 appId 只加载一次历史，
      * 避免"切换模型/类型时重复加载历史导致消息重复"。
      */
-    private MessageWindowChatMemory getOrCreateChatMemory(long appId) {
+    private ChatMemory getOrCreateChatMemory(long appId) {
         return memoryCache.get(appId, id -> {
-            MessageWindowChatMemory chatMemory = MessageWindowChatMemory
+            MessageWindowChatMemory delegate = MessageWindowChatMemory
                     .builder()
                     .id(appId)
                     .chatMemoryStore(chatMemoryStore)
                     .maxMessages(MAX_MEMORY_MESSAGES)
                     .build();
+            // 串行化同一 appId 的读-改-写，避免并行工具调用期间互相覆盖 Redis 记忆
+            ChatMemory chatMemory = new SynchronizedChatMemory(delegate);
             // 从数据库加载历史对话到记忆中（按 token 预算回放，保证语义主线不丢）
             chatHistoryOriginalService.loadOriginalChatHistoryToMemory(appId, chatMemory);
             return chatMemory;

@@ -25,7 +25,7 @@ import dev.langchain4j.data.message.ImageContent;
 import dev.langchain4j.data.message.TextContent;
 import dev.langchain4j.data.message.ToolExecutionResultMessage;
 import dev.langchain4j.data.message.UserMessage;
-import dev.langchain4j.memory.chat.MessageWindowChatMemory;
+import dev.langchain4j.memory.ChatMemory;
 import dev.langchain4j.model.TokenCountEstimator;
 import dev.langchain4j.model.openai.OpenAiTokenCountEstimator;
 import jakarta.annotation.PostConstruct;
@@ -194,7 +194,7 @@ public class ChatHistoryOriginalServiceImpl extends ServiceImpl<ChatHistoryOrigi
      * @return 加载成功的数量
      */
     @Override
-    public int loadOriginalChatHistoryToMemory(Long appId, MessageWindowChatMemory chatMemory) {
+    public int loadOriginalChatHistoryToMemory(Long appId, ChatMemory chatMemory) {
         return loadOriginalChatHistoryToMemory(appId, chatMemory, chatHistoryReplayProperties.getScanLimit());
     }
 
@@ -207,7 +207,7 @@ public class ChatHistoryOriginalServiceImpl extends ServiceImpl<ChatHistoryOrigi
      * @return 加载成功的数量
      */
     @Override
-    public int loadOriginalChatHistoryToMemory(Long appId, MessageWindowChatMemory chatMemory, int scanLimit) {
+    public int loadOriginalChatHistoryToMemory(Long appId, ChatMemory chatMemory, int scanLimit) {
         try {
             // 1. 按预算查询历史记录（返回 id 正序，且已保证工具调用成对、以 user 开头）
             List<ChatHistoryOriginal> originalHistoryList = queryHistoryByBudget(appId, scanLimit);
@@ -269,6 +269,15 @@ public class ChatHistoryOriginalServiceImpl extends ServiceImpl<ChatHistoryOrigi
 
         List<ChatHistoryOriginal> asc = new ArrayList<>(scanned);
         Collections.reverse(asc);   // 现在是 id ASC
+
+        // 1.1 过滤历史遗留的「本次生成失败」AI 记录。
+        //     这些是失败提示文案，不是模型真实回复；回放给下一轮会污染上下文，
+        //     使「继续」时模型反复看到自己失败的记录（生产上曾因此形成 400 死循环）。
+        asc.removeIf(record -> typeOf(record) == ChatHistoryMessageTypeEnum.AI
+                && isFailureMarker(record.getMessage()));
+        if (asc.isEmpty()) {
+            return Collections.emptyList();
+        }
 
         // 2. 最新一条若是本轮 user 消息，跳过 —— 它由本次请求本身携带，避免重复。
         //    若不是 user（例如上轮异常中断遗留的工具记录），保留，交给下面的配对逻辑处理。
@@ -430,9 +439,11 @@ public class ChatHistoryOriginalServiceImpl extends ServiceImpl<ChatHistoryOrigi
             log.debug("历史回放窗口头部存在 {} 条非 user 记录，已截断", start);
             result = new ArrayList<>(result.subList(start, result.size()));
         }
-        // 11. 兜底：结尾不能停在孤立的 request 上（否则悬空 tool_calls）
-        while (!result.isEmpty()
-                && typeOf(result.get(result.size() - 1)) == ChatHistoryMessageTypeEnum.TOOL_EXECUTION_REQUEST) {
+        // 11. 兜底：结尾不能停在未闭合的工具回合上（否则下一轮发出孤立 role 'tool' 消息，
+        //     上游直接 400: The tool output does not match a previous tool call）。
+        //     工具记录总是连续出现在 AI 之后、下一条 USER/AI 之前；末尾连续的工具段
+        //     若没有后续 AI 收尾，说明是上一轮执行中断遗留，整段丢弃最安全。
+        while (!result.isEmpty() && isToolMessage(typeOf(result.get(result.size() - 1)))) {
             result.remove(result.size() - 1);
         }
 
@@ -546,6 +557,17 @@ public class ChatHistoryOriginalServiceImpl extends ServiceImpl<ChatHistoryOrigi
         return record == null ? null : ChatHistoryMessageTypeEnum.getEnumByValue(record.getMessageType());
     }
 
+    /** 判断是否为落库的失败提示文案（只应进展示表，不应回放给模型） */
+    private boolean isFailureMarker(String message) {
+        return StrUtil.isNotBlank(message)
+                && (message.contains("本次生成失败：") || message.contains("AI回复失败:"));
+    }
+
+    private boolean isToolMessage(ChatHistoryMessageTypeEnum type) {
+        return type == ChatHistoryMessageTypeEnum.TOOL_EXECUTION_REQUEST
+                || type == ChatHistoryMessageTypeEnum.TOOL_EXECUTION_RESULT;
+    }
+
     /**
      * 将历史记录加载到内存中
      *
@@ -553,7 +575,7 @@ public class ChatHistoryOriginalServiceImpl extends ServiceImpl<ChatHistoryOrigi
      * @param chatMemory          聊天记忆
      * @return 加载的记录数
      */
-    private int loadMessagesToMemory(List<ChatHistoryOriginal> originalHistoryList, MessageWindowChatMemory chatMemory) {
+    private int loadMessagesToMemory(List<ChatHistoryOriginal> originalHistoryList, ChatMemory chatMemory) {
         if (CollUtil.isEmpty(originalHistoryList)) {
             return 0;
         }
@@ -566,12 +588,57 @@ public class ChatHistoryOriginalServiceImpl extends ServiceImpl<ChatHistoryOrigi
         // set() 只调一次 updateMessages（0 次 GET、1 次写），窗口裁剪仍由记忆内部完成。
         List<ChatMessage> buffer = new ArrayList<>(originalHistoryList.size());
         int loadedCount = 0;
-        // 遍历原始历史记录，根据类型将消息转换后放入缓冲区
-        for (ChatHistoryOriginal history : originalHistoryList) {
-            // 这里需要根据消息类型进行转换，支持 AI, user, toolExecutionRequest, toolExecutionResult 4种类型
-            String messageType = history.getMessageType();
-            ChatHistoryMessageTypeEnum messageTypeEnum = ChatHistoryMessageTypeEnum.getEnumByValue(messageType);
-            switch (messageTypeEnum) {
+        // 遍历原始历史记录，根据类型将消息转换后放入缓冲区。
+        // 工具记录按「回合」成组处理：数据库中的并行 tool_calls 是 R1,S1,R2,S2 逐条交错的，
+        // 而 LangChain4j 运行时写入记忆的是「一条含全部 tool_calls 的 AiMessage + 逐条结果」。
+        // 这里按运行时格式重建，避免回放后与上游按回合校验 tool_call_id 时产生差异。
+        int idx = 0;
+        while (idx < originalHistoryList.size()) {
+            ChatHistoryOriginal history = originalHistoryList.get(idx);
+            ChatHistoryMessageTypeEnum type = typeOf(history);
+            if (type == null) {
+                log.error("未知消息类型: {}", history.getMessageType());
+                idx++;
+                continue;
+            }
+            if (isToolMessage(type)) {
+                List<ToolExecutionRequest> requests = new ArrayList<>();
+                List<ToolExecutionResultMessage> results = new ArrayList<>();
+                String text = "";
+                int start = idx;
+                while (idx < originalHistoryList.size()
+                        && isToolMessage(typeOf(originalHistoryList.get(idx)))) {
+                    ChatHistoryOriginal record = originalHistoryList.get(idx);
+                    if (typeOf(record) == ChatHistoryMessageTypeEnum.TOOL_EXECUTION_REQUEST) {
+                        ToolRequestMessage toolRequestMessage = JSONUtil.toBean(record.getMessage(), ToolRequestMessage.class);
+                        requests.add(ToolExecutionRequest.builder()
+                                .id(toolRequestMessage.getId())
+                                .name(toolRequestMessage.getName())
+                                .arguments(toolRequestMessage.getArguments())
+                                .build());
+                        if (StrUtil.isEmpty(text) && StrUtil.isNotEmpty(toolRequestMessage.getText())) {
+                            text = toolRequestMessage.getText();
+                        }
+                    } else {
+                        ToolExecutedMessage toolExecutedMessage = JSONUtil.toBean(record.getMessage(), ToolExecutedMessage.class);
+                        results.add(ToolExecutionResultMessage.from(
+                                toolExecutedMessage.getId(),
+                                toolExecutedMessage.getName(),
+                                toolExecutedMessage.getResult()));
+                    }
+                    idx++;
+                }
+                if (!requests.isEmpty()) {
+                    // 有些工具调用请求带有文本，有些没有
+                    buffer.add(StrUtil.isEmpty(text)
+                            ? AiMessage.from(requests)
+                            : AiMessage.from(text, requests));
+                }
+                buffer.addAll(results);
+                loadedCount += idx - start;
+                continue;
+            }
+            switch (type) {
                 case USER -> {
                     // 用户消息可能是多模态的（文本 + 图片），需要还原成 Content 列表，
                     // 否则图片会退化成一串 JSON 文本，模型看不到图。
@@ -589,31 +656,9 @@ public class ChatHistoryOriginalServiceImpl extends ServiceImpl<ChatHistoryOrigi
                     buffer.add(AiMessage.from(history.getMessage()));
                     loadedCount++;
                 }
-                case TOOL_EXECUTION_REQUEST -> {
-                    ToolRequestMessage toolRequestMessage = JSONUtil.toBean(history.getMessage(), ToolRequestMessage.class);
-                    ToolExecutionRequest toolExecutionRequest = ToolExecutionRequest.builder()
-                            .id(toolRequestMessage.getId())
-                            .name(toolRequestMessage.getName())
-                            .arguments(toolRequestMessage.getArguments())
-                            .build();
-                    // 有些工具调用请求带有文本，有些没有
-                    if (toolRequestMessage.getText().isEmpty()) {
-                        buffer.add(AiMessage.from(List.of(toolExecutionRequest)));
-                    } else {
-                        buffer.add(AiMessage.from(toolRequestMessage.getText(), List.of(toolExecutionRequest)));
-                    }
-                    loadedCount++;
-                }
-                case TOOL_EXECUTION_RESULT -> {
-                    ToolExecutedMessage toolExecutedMessage = JSONUtil.toBean(history.getMessage(), ToolExecutedMessage.class);
-                    String id = toolExecutedMessage.getId();
-                    String toolName = toolExecutedMessage.getName();
-                    String toolExecutionResult = toolExecutedMessage.getResult();
-                    buffer.add(ToolExecutionResultMessage.from(id, toolName, toolExecutionResult));
-                    loadedCount++;
-                }
-                case null -> log.error("未知消息类型: {}", messageType);
+                default -> log.error("未知消息类型: {}", history.getMessageType());
             }
+            idx++;
         }
         if (!buffer.isEmpty()) {
             chatMemory.set(buffer);

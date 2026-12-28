@@ -154,8 +154,7 @@ public class JsonMessageStreamHandler {
                     } catch (Exception e) {
                         log.error("记录失败信息时出错，appId: {}", appId, e);
                     }
-                    chatHistoryOriginalService.addOriginalChatMessage(appId, errorMessage,
-                            ChatHistoryMessageTypeEnum.AI.getValue(), loginUser.getId());
+                    // 失败文案只进展示表 chat_history，不进原始历史，避免污染下一轮模型记忆
                 });
     }
 
@@ -330,16 +329,19 @@ public class JsonMessageStreamHandler {
             String marker = failureReason != null
                     ? ERROR_MARKER + failureReason
                     : (interrupted ? INTERRUPT_MARKER : "");
-            if (!marker.isEmpty()) {
-                // 只在各自确实有内容时加标记：模型还在调工具、一个字都没产出时，
-                // 不该凭空造出一条只含标记的空回复
-                if (StrUtil.isNotBlank(aiContent)) {
-                    aiContent = aiContent + marker;
-                }
-                if (StrUtil.isNotBlank(displayContent)) {
-                    displayContent = displayContent + marker;
-                    appendDisplayBlock(displayBlocks, ChatHistoryDisplayCodec.BLOCK_TYPE_CONTENT, marker);
-                }
+            // 展示表保留失败/中断标记，让用户能看出本轮为什么没写完
+            if (!marker.isEmpty() && StrUtil.isNotBlank(displayContent)) {
+                displayContent = displayContent + marker;
+                appendDisplayBlock(displayBlocks, ChatHistoryDisplayCodec.BLOCK_TYPE_CONTENT, marker);
+            }
+            // 原始历史（用于下一轮模型回放）只写干净的 AI 正文与中断收尾：
+            // 1) 失败文案不能作为 assistant 消息回放，否则「继续」时模型会反复看到自己失败的记录；
+            // 2) 中断时即使 AI 正文为空，也要落一条中断标记，把可能悬空的工具回合闭合。
+            String originalAiContent = aiContent;
+            if (interrupted && failureReason == null) {
+                originalAiContent = StrUtil.isBlank(aiContent)
+                        ? INTERRUPT_MARKER.trim()
+                        : aiContent + INTERRUPT_MARKER;
             }
             // 工具调用信息入库
             if (!toolRecords.isEmpty()) {
@@ -349,17 +351,14 @@ public class JsonMessageStreamHandler {
                 });
                 chatHistoryOriginalService.addOriginalChatMessageBatch(toolRecords);
             }
-            // 模型在首包就失败时一个字都没产出，此时至少要落一条失败记录，
+            // 模型在首包就失败时一个字都没产出，此时展示表至少要落一条失败记录，
             // 否则用户刷新页面后这一轮完全消失，无法判断"点了发送但没反应"
-            if (failureReason != null && StrUtil.isBlank(aiContent)) {
-                aiContent = "本次生成失败：" + failureReason;
-            }
             if (failureReason != null && StrUtil.isBlank(displayContent)) {
-                displayContent = "> ⚠ " + aiContent;
+                displayContent = "> ⚠ 本次生成失败：" + failureReason;
             }
-            // Ai response 入库（只有当有内容时才保存）
-            if (StrUtil.isNotBlank(aiContent)) {
-                chatHistoryOriginalService.addOriginalChatMessage(appId, aiContent,
+            // Ai response 入库（仅写干净的正文与中断收尾）
+            if (StrUtil.isNotBlank(originalAiContent)) {
+                chatHistoryOriginalService.addOriginalChatMessage(appId, originalAiContent,
                         ChatHistoryMessageTypeEnum.AI.getValue(), loginUser.getId());
             }
             // 展示用消息：如果生成过程中已经写过检查点，就更新同一行，避免重复。
@@ -374,7 +373,7 @@ public class JsonMessageStreamHandler {
             } else if (interrupted) {
                 log.info("生成被中断，已落库已生成内容，appId: {}, 长度: {}", appId, displayContent.length());
             }
-            return StrUtil.isBlank(aiContent) ? null : aiContent;
+            return StrUtil.isBlank(originalAiContent) ? null : originalAiContent;
         } catch (Exception e) {
             // 落库失败不能影响取消流程本身（此时连接已经断了，抛出去也没人接）
             log.error("保存对话历史失败，appId: {}, 中断: {}, 原因: {}", appId, interrupted, e.toString());
