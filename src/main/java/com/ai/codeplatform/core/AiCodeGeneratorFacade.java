@@ -16,6 +16,7 @@ import com.ai.codeplatform.ai.model.message.ToolRequestMessage;
 import com.ai.codeplatform.ai.model.message.StreamMessageTypeEnum;
 import com.ai.codeplatform.constant.AppConstant;
 import com.ai.codeplatform.core.builder.VueProjectBuilder;
+import com.ai.codeplatform.core.handler.ThinkingTagStripper;
 import com.ai.codeplatform.rag.RagSwitchHolder;
 import com.ai.codeplatform.core.parser.CodeParserExecutor;
 import com.ai.codeplatform.core.saver.CodeFileSaverExecutor;
@@ -281,6 +282,8 @@ public class AiCodeGeneratorFacade {
      * @return 流式字符串响应
      */
     private Flux<String> processTokenStream(TokenStream tokenStream, Long appId, String modelName) {
+        // 清洗上游混入 content / reasoning_content 的 <thinking> 标签碎片
+        ThinkingTagStripper thinkingTagStripper = new ThinkingTagStripper();
         // 标记本轮生成中 AI 是否已自行调用构建工具（buildVueProject）
         AtomicBoolean buildToolInvoked = new AtomicBoolean(false);
         // 工具循环里每轮都是一次独立计费调用，只取最后一轮会严重低估，这里逐轮累加
@@ -297,9 +300,16 @@ public class AiCodeGeneratorFacade {
                             completeAsInterrupted(sink, appId, usageAcc, modelName, intermediateCalls);
                             return;
                         }
-                        // 封装AI响应消息并发送到流中
-                        AiResponseMessage aiResponseMessage = new AiResponseMessage(partialResponse.text());
-                        sink.next(JSONUtil.toJsonStr(aiResponseMessage));
+                        // 剥离上游混入正文的 <thinking> 标签，标签内文本归入思考帧
+                        ThinkingTagStripper.Result cleaned = thinkingTagStripper.feed(partialResponse.text(), false);
+                        if (cleaned.hasThinking()) {
+                            sink.next(JSONUtil.toJsonStr(Map.of(
+                                    "type", StreamMessageTypeEnum.THINKING.getValue(),
+                                    "data", cleaned.thinking())));
+                        }
+                        if (cleaned.hasContent()) {
+                            sink.next(JSONUtil.toJsonStr(new AiResponseMessage(cleaned.content())));
+                        }
                     })
                     .onPartialThinkingWithContext((PartialThinking partialThinking,PartialThinkingContext context) -> {
                         if (cancelGenerationManager.isCancelled(appId)) {
@@ -309,11 +319,15 @@ public class AiCodeGeneratorFacade {
                             completeAsInterrupted(sink, appId, usageAcc, modelName, intermediateCalls);
                             return;
                         }
-                        Map<String, String> thinkingMsg = Map.of(
-                            "type", StreamMessageTypeEnum.THINKING.getValue(),
-                            "data", partialThinking.text()
-                        );
-                        sink.next(JSONUtil.toJsonStr(thinkingMsg));
+                        ThinkingTagStripper.Result cleaned = thinkingTagStripper.feed(partialThinking.text(), true);
+                        if (cleaned.hasThinking()) {
+                            sink.next(JSONUtil.toJsonStr(Map.of(
+                                    "type", StreamMessageTypeEnum.THINKING.getValue(),
+                                    "data", cleaned.thinking())));
+                        }
+                        if (cleaned.hasContent()) {
+                            sink.next(JSONUtil.toJsonStr(new AiResponseMessage(cleaned.content())));
+                        }
                     })
                     .onPartialToolCallWithContext((PartialToolCall partialToolCall, PartialToolCallContext context) -> {
                         if (cancelGenerationManager.isCancelled(appId)) {
@@ -356,6 +370,15 @@ public class AiCodeGeneratorFacade {
                             log.info("多轮工具调用完成，appId: {}, 中间轮次: {}, 总token: {}",
                                     appId, intermediateCalls.get(),
                                     usageAcc.get() == null ? null : usageAcc.get().totalTokenCount());
+                        }
+                        ThinkingTagStripper.Result tail = thinkingTagStripper.flush(true);
+                        if (tail.hasThinking()) {
+                            sink.next(JSONUtil.toJsonStr(Map.of(
+                                    "type", StreamMessageTypeEnum.THINKING.getValue(),
+                                    "data", tail.thinking())));
+                        }
+                        if (tail.hasContent()) {
+                            sink.next(JSONUtil.toJsonStr(new AiResponseMessage(tail.content())));
                         }
                         if (cancelGenerationManager.isCancelled(appId)) {
                             cancelGenerationManager.remove(appId);
@@ -420,10 +443,16 @@ public class AiCodeGeneratorFacade {
                             completeAsInterrupted(sink, appId, usageAcc, modelName, intermediateCalls);
                             return;
                         }
-                        // 将AI思考过程封装为map后，转为json字符串给下游处理
+                        // 剥离上游可能混入的 <thinking> 标签与空白片段
+                        String thinkingText = partialThinking.text()
+                                .replace("<thinking>", "")
+                                .replace("</thinking>", "");
+                        if (StrUtil.isBlank(thinkingText)) {
+                            return;
+                        }
                         Map<String, String> thinkingMsg = Map.of(
                                 "type", StreamMessageTypeEnum.THINKING.getValue(),
-                                "data", partialThinking.text()
+                                "data", thinkingText
                         );
                         sink.next(JSONUtil.toJsonStr(thinkingMsg));
                     })

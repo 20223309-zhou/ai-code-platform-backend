@@ -187,7 +187,7 @@ public class JsonMessageStreamHandler {
      * 追加展示分段：连续同类文本合并为一段，避免 SSE 每个 token 都生成一个块。
      */
     private void appendDisplayBlock(List<DisplayBlock> blocks, String type, String text) {
-        if (StrUtil.isEmpty(text)) {
+        if (StrUtil.isBlank(text)) {
             return;
         }
         if (!blocks.isEmpty()) {
